@@ -2,7 +2,9 @@ use std::io::Stdout;
 
 use anyhow::Result;
 use crossterm::cursor;
-use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
+use crossterm::event::{
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
@@ -12,13 +14,13 @@ use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{
-    Block, BorderType, Borders, Cell, Clear, Paragraph, Row, Sparkline, Table, TableState, Tabs,
-    Wrap,
+    Block, BorderType, Borders, Cell, Clear, Paragraph, Row, Scrollbar, ScrollbarOrientation,
+    ScrollbarState, Sparkline, Table, TableState, Tabs, Wrap,
 };
 use ratatui::{Frame, Terminal};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::app::modal::{ConfirmModal, FormModal, InfoModal, Modal};
+use crate::app::modal::{ConfirmModal, FormModal, InfoModal, Modal, YamlEditorModal};
 use crate::app::{bytes_label, App, CoreState, GroupRow, Tab, Toast, ToastKind};
 use crate::core::log::LogEntry;
 use crate::form::{Field, FieldKind};
@@ -50,6 +52,7 @@ pub fn init_terminal() -> Result<TuiTerminal> {
     // Mouse capture is optional; a terminal that does not support it should
     // still get a usable keyboard-only TUI.
     let _ = execute!(stdout, EnableMouseCapture);
+    let _ = execute!(stdout, EnableBracketedPaste);
     let backend = CrosstermBackend::new(stdout);
     let terminal = Terminal::new(backend)?;
     Ok(terminal)
@@ -58,6 +61,7 @@ pub fn init_terminal() -> Result<TuiTerminal> {
 pub fn restore_terminal(terminal: &mut TuiTerminal) -> Result<()> {
     disable_raw_mode()?;
     let _ = execute!(terminal.backend_mut(), DisableMouseCapture);
+    let _ = execute!(terminal.backend_mut(), DisableBracketedPaste);
     execute!(terminal.backend_mut(), LeaveAlternateScreen, cursor::Show)?;
     terminal.show_cursor()?;
     Ok(())
@@ -1743,6 +1747,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
             ("e", "编辑"),
             ("f", "过滤"),
             ("o", "覆写"),
+            ("O", "文件"),
             ("J/K", "排序"),
         ],
         Tab::Resources => {
@@ -1873,6 +1878,7 @@ fn draw_modal(frame: &mut Frame, area: Rect, modal: &mut Modal) {
         Modal::Form(form) => draw_form_modal(frame, area, form),
         Modal::Confirm(confirm) => draw_confirm_modal(frame, area, confirm),
         Modal::Info(info) => draw_info_modal(frame, area, info),
+        Modal::YamlEditor(editor) => draw_yaml_editor(frame, area, editor),
     }
 }
 
@@ -2073,6 +2079,245 @@ fn draw_info_modal(frame: &mut Frame, area: Rect, info: &mut InfoModal) {
 
     frame.render_widget(Clear, rect);
     frame.render_widget(paragraph.scroll((info.scroll, 0)), rect);
+}
+
+fn draw_yaml_editor(frame: &mut Frame, area: Rect, editor: &mut YamlEditorModal) {
+    let rect = centered(area, 92, 88);
+    frame.render_widget(Clear, rect);
+    let title = if editor.dirty {
+        format!("{} ●", editor.title)
+    } else {
+        editor.title.clone()
+    };
+    let block = panel(title);
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    if inner.height < 2 || inner.width < 12 {
+        return;
+    }
+
+    let editor_height = inner.height.saturating_sub(1);
+    let editor_area = Rect::new(inner.x, inner.y, inner.width, editor_height);
+    let footer_area = Rect::new(inner.x, inner.y + editor_height, inner.width, 1);
+
+    let line_count = editor.lines.len();
+    let number_width = line_count.max(1).to_string().len().max(2);
+    let prefix_width = number_width as u16 + 3;
+    let content_width = editor_area.width.saturating_sub(prefix_width + 1) as usize;
+    if content_width == 0 {
+        return;
+    }
+
+    let view_height = editor_area.height as usize;
+    if editor.row < editor.scroll {
+        editor.scroll = editor.row;
+    } else if editor.row >= editor.scroll + view_height {
+        editor.scroll = editor.row + 1 - view_height;
+    }
+    editor.scroll = editor.scroll.min(line_count.saturating_sub(view_height));
+
+    let cursor_byte = char_to_byte(&editor.lines[editor.row], editor.col);
+    let cursor_col = display_width(&editor.lines[editor.row][..cursor_byte]);
+    if cursor_col < editor.hscroll {
+        editor.hscroll = cursor_col;
+    } else if cursor_col >= editor.hscroll + content_width {
+        editor.hscroll = cursor_col + 1 - content_width;
+    }
+
+    let mut lines = Vec::with_capacity(view_height);
+    let end = (editor.scroll + view_height).min(line_count);
+    for index in editor.scroll..end {
+        let number = format!("{:>width$}", index + 1, width = number_width);
+        let mut spans = vec![
+            Span::styled(number, Style::default().fg(MUTED)),
+            Span::styled(" │ ", Style::default().fg(BORDER)),
+        ];
+        spans.extend(clip_spans(
+            &highlight_yaml_line(&editor.lines[index]),
+            editor.hscroll,
+            content_width,
+        ));
+        lines.push(Line::from(spans));
+    }
+    frame.render_widget(Paragraph::new(Text::from(lines)), editor_area);
+
+    let scroll_area = Rect::new(
+        editor_area.x + editor_area.width.saturating_sub(1),
+        editor_area.y,
+        1,
+        editor_area.height,
+    );
+    let mut scroll_state = ScrollbarState::new(line_count)
+        .position(editor.scroll)
+        .viewport_content_length(view_height);
+    frame.render_stateful_widget(
+        Scrollbar::new(ScrollbarOrientation::VerticalRight)
+            .style(Style::default().fg(BORDER))
+            .thumb_style(Style::default().fg(ACCENT)),
+        scroll_area,
+        &mut scroll_state,
+    );
+
+    let footer = if let Some(error) = &editor.error {
+        Line::from(Span::styled(
+            format!(
+                " {}",
+                truncate(error, footer_area.width.saturating_sub(2) as usize)
+            ),
+            Style::default().fg(RED),
+        ))
+    } else {
+        Line::from(vec![
+            Span::styled(
+                format!(" 行 {}, 列 {} ", editor.row + 1, editor.col + 1),
+                Style::default().fg(MUTED),
+            ),
+            Span::styled(
+                "· Ctrl+S 应用 · Esc 取消 · Tab 缩进",
+                Style::default().fg(MUTED),
+            ),
+        ])
+    };
+    frame.render_widget(Paragraph::new(footer), footer_area);
+
+    let cursor_x = editor_area.x + prefix_width + (cursor_col - editor.hscroll) as u16;
+    let cursor_y = editor_area.y + (editor.row - editor.scroll) as u16;
+    if cursor_x < editor_area.x + editor_area.width && cursor_y < editor_area.y + editor_area.height
+    {
+        frame.set_cursor_position((cursor_x, cursor_y));
+    }
+}
+
+fn char_to_byte(text: &str, char_index: usize) -> usize {
+    text.char_indices()
+        .nth(char_index)
+        .map(|(index, _)| index)
+        .unwrap_or(text.len())
+}
+
+fn highlight_yaml_line(line: &str) -> Vec<Span<'static>> {
+    let trimmed = line.trim_start();
+    if trimmed.starts_with('#') {
+        return vec![Span::styled(line.to_string(), Style::default().fg(GREEN))];
+    }
+    if let Some((code, comment)) = line.split_once('#') {
+        let mut spans = highlight_yaml_code(code);
+        spans.push(Span::styled(
+            format!("#{comment}"),
+            Style::default().fg(GREEN),
+        ));
+        return spans;
+    }
+    highlight_yaml_code(line)
+}
+
+fn highlight_yaml_code(line: &str) -> Vec<Span<'static>> {
+    let indent_len = line.len() - line.trim_start().len();
+    let indent = &line[..indent_len];
+    let body = &line[indent_len..];
+    let mut spans = Vec::new();
+    if !indent.is_empty() {
+        spans.push(Span::styled(indent.to_string(), Style::default().fg(MUTED)));
+    }
+    if body.is_empty() {
+        return spans;
+    }
+    if let Some(rest) = body.strip_prefix("- ") {
+        spans.push(Span::styled("- ".to_string(), Style::default().fg(BORDER)));
+        let rest = rest.trim_start();
+        if rest.starts_with('{') || rest.starts_with('[') || rest.starts_with('"') {
+            spans.push(Span::styled(rest.to_string(), Style::default().fg(TEXT)));
+        } else {
+            spans.extend(rule_spans(rest));
+        }
+        return spans;
+    }
+    if let Some((key, value)) = body.split_once(':') {
+        spans.push(Span::styled(
+            format!("{key}:"),
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ));
+        if !value.is_empty() {
+            spans.push(Span::styled(value.to_string(), Style::default().fg(TEXT)));
+        }
+        return spans;
+    }
+    spans.push(Span::styled(body.to_string(), Style::default().fg(TEXT)));
+    spans
+}
+
+fn rule_spans(rule: &str) -> Vec<Span<'static>> {
+    let parts: Vec<&str> = rule.split(',').collect();
+    let mut spans = Vec::new();
+    for (index, part) in parts.iter().enumerate() {
+        if index > 0 {
+            spans.push(Span::styled(",".to_string(), Style::default().fg(BORDER)));
+        }
+        let target = part.trim();
+        let style = match index {
+            0 => Style::default().fg(ACCENT),
+            2 => Style::default().fg(
+                if target.eq_ignore_ascii_case("DIRECT") || target.eq_ignore_ascii_case("REJECT") {
+                    GREEN
+                } else {
+                    GOLD
+                },
+            ),
+            3 => Style::default().fg(MUTED),
+            _ => Style::default().fg(TEXT),
+        };
+        spans.push(Span::styled((*part).to_string(), style));
+    }
+    spans
+}
+
+fn clip_spans(spans: &[Span<'static>], start: usize, width: usize) -> Vec<Span<'static>> {
+    if width == 0 {
+        return Vec::new();
+    }
+    let end = start.saturating_add(width);
+    let mut out = Vec::new();
+    let mut col = 0usize;
+    for span in spans {
+        let mut piece = String::new();
+        for ch in span.content.chars() {
+            let char_width = ch.width().unwrap_or(0);
+            if char_width == 0 {
+                if col >= start && col < end {
+                    piece.push(ch);
+                }
+                continue;
+            }
+            let next = col + char_width;
+            if next <= start {
+                col = next;
+                continue;
+            }
+            if col < start {
+                let visible = next.saturating_sub(start).min(width);
+                piece.push_str(&" ".repeat(visible));
+                col = next;
+                continue;
+            }
+            if col >= end {
+                break;
+            }
+            if next > end {
+                piece.push_str(&" ".repeat(end.saturating_sub(col)));
+                col = end;
+                break;
+            }
+            piece.push(ch);
+            col = next;
+        }
+        if !piece.is_empty() {
+            out.push(Span::styled(piece, span.style));
+        }
+        if col >= end {
+            break;
+        }
+    }
+    out
 }
 
 fn draw_empty(frame: &mut Frame, area: Rect, message: &str) {
@@ -2800,6 +3045,42 @@ mod tests {
     }
 
     #[test]
+    fn yaml_editor_renders_line_numbers_and_highlights() {
+        let mut app = App::for_test(PathBuf::from("config.example.yaml"));
+        app.toast = None;
+        app.modal = Some(Modal::YamlEditor(YamlEditorModal::new(
+            "编辑覆写配置",
+            "# 注释\n+rules:\n  - DOMAIN-SUFFIX,example.com,DIRECT",
+        )));
+        let backend = ratatui::backend::TestBackend::new(100, 30);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        let compact: String = text.chars().filter(|ch| !ch.is_whitespace()).collect();
+        assert!(compact.contains("编辑覆写配置"), "{text}");
+        assert!(compact.contains("+rules:"), "{text}");
+        assert!(compact.contains("DOMAIN-SUFFIX"), "{text}");
+        assert!(compact.contains("1"), "{text}");
+        assert!(compact.contains("2"), "{text}");
+        assert!(compact.contains("3"), "{text}");
+    }
+
+    #[test]
+    fn clip_spans_handles_cjk_and_horizontal_scroll() {
+        let spans = vec![Span::styled("中文abc", Style::default())];
+        let clipped = clip_spans(&spans, 1, 4);
+        let text: String = clipped.iter().map(|span| span.content.as_ref()).collect();
+        assert_eq!(text, " 文a");
+        assert_eq!(display_width(&text), 4);
+    }
+
+    #[test]
     fn renders_all_screens_without_panicking() {
         let mut app = App::for_test(PathBuf::from("config.example.yaml"));
         let backend = ratatui::backend::TestBackend::new(120, 40);
@@ -2850,5 +3131,11 @@ mod tests {
             app.tab = tab;
             narrow.draw(|frame| draw(frame, &mut app)).unwrap();
         }
+
+        app.modal = Some(Modal::YamlEditor(YamlEditorModal::new(
+            "编辑覆写配置",
+            "+rules:\n  - MATCH,DIRECT\n",
+        )));
+        narrow.draw(|frame| draw(frame, &mut app)).unwrap();
     }
 }

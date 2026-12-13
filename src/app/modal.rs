@@ -5,6 +5,7 @@ pub enum Modal {
     Form(FormModal),
     Confirm(ConfirmModal),
     Info(InfoModal),
+    YamlEditor(YamlEditorModal),
 }
 
 #[derive(Clone, Debug)]
@@ -148,6 +149,188 @@ pub struct InfoModal {
     pub scroll: u16,
 }
 
+/// Multi-line YAML override editor used by the "编辑覆写配置" modal.
+///
+/// The cursor is stored as a character index, not a byte offset, so editing
+/// CJK comments and rule payloads stays predictable.
+#[derive(Clone, Debug)]
+pub struct YamlEditorModal {
+    pub title: String,
+    pub lines: Vec<String>,
+    pub row: usize,
+    pub col: usize,
+    pub scroll: usize,
+    pub hscroll: usize,
+    pub error: Option<String>,
+    pub dirty: bool,
+}
+
+impl YamlEditorModal {
+    pub fn new(title: impl Into<String>, text: impl Into<String>) -> Self {
+        let text = text.into().replace("\r\n", "\n").replace('\r', "");
+        let mut lines: Vec<String> = text.split('\n').map(ToString::to_string).collect();
+        if lines.is_empty() {
+            lines.push(String::new());
+        }
+        Self {
+            title: title.into(),
+            lines,
+            row: 0,
+            col: 0,
+            scroll: 0,
+            hscroll: 0,
+            error: None,
+            dirty: false,
+        }
+    }
+
+    pub fn text(&self) -> String {
+        self.lines.join("\n")
+    }
+
+    fn mark_edit(&mut self) {
+        self.dirty = true;
+        self.error = None;
+    }
+
+    fn line_len(&self, row: usize) -> usize {
+        self.lines
+            .get(row)
+            .map(|line| line.chars().count())
+            .unwrap_or(0)
+    }
+
+    fn clamp_col(&mut self) {
+        self.col = self.col.min(self.line_len(self.row));
+    }
+
+    pub fn insert_char(&mut self, ch: char) {
+        if ch == '\n' {
+            self.newline();
+            return;
+        }
+        let byte = char_to_byte(&self.lines[self.row], self.col);
+        self.lines[self.row].insert(byte, ch);
+        self.col += 1;
+        self.mark_edit();
+    }
+
+    pub fn insert_text(&mut self, text: &str) {
+        let text = text.replace("\r\n", "\n").replace('\r', "");
+        if text.is_empty() {
+            return;
+        }
+        for (index, part) in text.split('\n').enumerate() {
+            if index > 0 {
+                self.newline();
+            }
+            if !part.is_empty() {
+                let byte = char_to_byte(&self.lines[self.row], self.col);
+                self.lines[self.row].insert_str(byte, part);
+                self.col += part.chars().count();
+            }
+        }
+        self.mark_edit();
+    }
+
+    pub fn newline(&mut self) {
+        let byte = char_to_byte(&self.lines[self.row], self.col);
+        let tail = self.lines[self.row].split_off(byte);
+        self.lines.insert(self.row + 1, tail);
+        self.row += 1;
+        self.col = 0;
+        self.mark_edit();
+    }
+
+    pub fn backspace(&mut self) {
+        if self.col > 0 {
+            let byte = char_to_byte(&self.lines[self.row], self.col - 1);
+            self.lines[self.row].remove(byte);
+            self.col -= 1;
+            self.mark_edit();
+        } else if self.row > 0 {
+            let current = self.lines.remove(self.row);
+            self.row -= 1;
+            self.col = self.line_len(self.row);
+            self.lines[self.row].push_str(&current);
+            self.mark_edit();
+        }
+    }
+
+    pub fn delete(&mut self) {
+        if self.col < self.line_len(self.row) {
+            let byte = char_to_byte(&self.lines[self.row], self.col);
+            self.lines[self.row].remove(byte);
+            self.mark_edit();
+        } else if self.row + 1 < self.lines.len() {
+            let next = self.lines.remove(self.row + 1);
+            self.lines[self.row].push_str(&next);
+            self.mark_edit();
+        }
+    }
+
+    pub fn insert_tab(&mut self) {
+        self.insert_text("  ");
+    }
+
+    pub fn left(&mut self) {
+        if self.col > 0 {
+            self.col -= 1;
+        } else if self.row > 0 {
+            self.row -= 1;
+            self.col = self.line_len(self.row);
+        }
+    }
+
+    pub fn right(&mut self) {
+        if self.col < self.line_len(self.row) {
+            self.col += 1;
+        } else if self.row + 1 < self.lines.len() {
+            self.row += 1;
+            self.col = 0;
+        }
+    }
+
+    pub fn up(&mut self) {
+        if self.row > 0 {
+            self.row -= 1;
+            self.clamp_col();
+        }
+    }
+
+    pub fn down(&mut self) {
+        if self.row + 1 < self.lines.len() {
+            self.row += 1;
+            self.clamp_col();
+        }
+    }
+
+    pub fn home(&mut self) {
+        self.col = 0;
+    }
+
+    pub fn end(&mut self) {
+        self.col = self.line_len(self.row);
+    }
+
+    pub fn page_up(&mut self, page: usize) {
+        self.row = self.row.saturating_sub(page);
+        self.clamp_col();
+    }
+
+    pub fn page_down(&mut self, page: usize) {
+        self.row = (self.row + page).min(self.lines.len().saturating_sub(1));
+        self.clamp_col();
+    }
+}
+
+fn char_to_byte(text: &str, char_index: usize) -> usize {
+    text.char_indices()
+        .nth(char_index)
+        .map(|(index, _)| index)
+        .unwrap_or(text.len())
+}
+
 /// A tiny character-oriented single-line editor.
 #[derive(Clone, Debug, Default)]
 pub struct TextEdit {
@@ -207,5 +390,38 @@ impl TextEdit {
         let before: String = self.chars[..self.cursor].iter().collect();
         let after: String = self.chars[self.cursor..].iter().collect();
         (before, after)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn yaml_editor_handles_cjk_cursor_and_line_joins() {
+        let mut editor = YamlEditorModal::new("编辑", "中文\nabc");
+        editor.right();
+        editor.insert_char('X');
+        assert_eq!(editor.lines[0], "中X文");
+        editor.end();
+        editor.backspace();
+        assert_eq!(editor.lines[0], "中X");
+
+        editor.home();
+        editor.down();
+        editor.backspace();
+        assert_eq!(editor.lines.len(), 1);
+        assert_eq!(editor.lines[0], "中Xabc");
+        assert_eq!(editor.col, 2);
+        assert!(editor.dirty);
+    }
+
+    #[test]
+    fn yaml_editor_pastes_multiline_text() {
+        let mut editor = YamlEditorModal::new("编辑", "");
+        editor.insert_text("a\nb\n");
+        assert_eq!(editor.lines, vec!["a", "b", ""]);
+        assert_eq!(editor.row, 2);
+        assert_eq!(editor.text(), "a\nb\n");
     }
 }

@@ -261,6 +261,7 @@ fn main() -> Result<()> {
                 std::io::stdout(),
                 crossterm::terminal::LeaveAlternateScreen,
                 crossterm::event::DisableMouseCapture,
+                crossterm::event::DisableBracketedPaste,
                 crossterm::cursor::Show
             );
         }

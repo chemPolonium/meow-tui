@@ -6,6 +6,7 @@
 /config.yaml.*
 /daemon.json
 /selector-cache.json
+/override.yaml
 /logs/
 
 # Geo databases are large downloaded artifacts.

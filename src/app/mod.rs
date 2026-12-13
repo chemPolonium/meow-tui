@@ -18,7 +18,7 @@ use ratatui::widgets::TableState;
 use serde_json::Value;
 use tokio::sync::{broadcast, mpsc};
 
-use crate::api::config_edit::{load_yaml, yaml_string};
+use crate::api::config_edit::{load_yaml, merge_override, yaml_string};
 use crate::api::subscription::{CertVerifyMode, ProxyTlsMode, SubscriptionMeta};
 use crate::api::{
     human_bytes, proxy_provider_rows, rule_provider_rows, AddSubscription, Connection, Connections,
@@ -32,7 +32,9 @@ use crate::form::{
 };
 use crate::ui;
 
-pub use modal::{ConfirmAction, ConfirmModal, FormAction, FormModal, InfoModal, Modal};
+pub use modal::{
+    ConfirmAction, ConfirmModal, FormAction, FormModal, InfoModal, Modal, YamlEditorModal,
+};
 
 const DEFAULT_DELAY_URL: &str = "http://www.gstatic.com/generate_204";
 const DELAY_TIMEOUT_MS: u16 = 5_000;
@@ -612,6 +614,9 @@ impl App {
                         }
                         Some(Ok(TermEvent::Mouse(mouse))) => {
                             self.handle_mouse(mouse);
+                        }
+                        Some(Ok(TermEvent::Paste(text))) => {
+                            self.handle_paste(text);
                         }
                         Some(Ok(TermEvent::Resize(_, _))) => {}
                         Some(Ok(_)) => {}
@@ -1694,6 +1699,26 @@ impl App {
         }
     }
 
+    fn handle_paste(&mut self, text: String) {
+        if let Some(Modal::YamlEditor(editor)) = &mut self.modal {
+            editor.insert_text(&text);
+            return;
+        }
+        if let Some(Modal::Form(form)) = &mut self.modal {
+            if form.editing {
+                for ch in text.chars().filter(|ch| *ch != '\r' && *ch != '\n') {
+                    form.edit.insert(ch);
+                }
+            }
+            return;
+        }
+        if let Some(editor) = &mut self.inline_edit {
+            for ch in text.chars().filter(|ch| *ch != '\r' && *ch != '\n') {
+                editor.edit.insert(ch);
+            }
+        }
+    }
+
     fn handle_key(&mut self, key: KeyEvent) {
         if self.modal.is_some() {
             self.handle_modal_key(key);
@@ -1849,6 +1874,13 @@ impl App {
                         info.scroll = info.scroll.saturating_sub(3);
                     } else {
                         info.scroll = info.scroll.saturating_add(3);
+                    }
+                }
+                Modal::YamlEditor(editor) => {
+                    if direction < 0 {
+                        editor.page_up(3);
+                    } else {
+                        editor.page_down(3);
                     }
                 }
                 _ => {}
@@ -2412,7 +2444,8 @@ impl App {
                 self.toast_info("已清除规则过滤器");
             }
             KeyCode::Char('a') => self.modal = Some(Modal::Form(rule_modal(None, None))),
-            KeyCode::Char('o') => self.modal = Some(Modal::Form(rules_override_modal())),
+            KeyCode::Char('o') => self.open_override_editor(),
+            KeyCode::Char('O') => self.modal = Some(Modal::Form(rules_override_modal())),
             KeyCode::Char('e') => {
                 let modal = self.selected_rule().map(|rule| {
                     let raw = self.raw_rule_line(rule);
@@ -2779,6 +2812,7 @@ impl App {
         };
         let keep = match &mut modal {
             Modal::Form(form) => self.handle_form_key(form, key),
+            Modal::YamlEditor(editor) => self.handle_yaml_editor_key(editor, key),
             Modal::Confirm(confirm) => match key.code {
                 KeyCode::Char('y') | KeyCode::Enter => {
                     self.execute_confirm(&confirm.action);
@@ -3222,6 +3256,132 @@ impl App {
             });
         }
         false
+    }
+
+    fn open_override_editor(&mut self) {
+        let text = std::fs::read_to_string(Self::override_draft_path())
+            .unwrap_or_else(|_| override_template());
+        self.modal = Some(Modal::YamlEditor(YamlEditorModal::new(
+            "编辑覆写配置",
+            text,
+        )));
+    }
+
+    fn override_draft_path() -> PathBuf {
+        crate::app_dir().join("override.yaml")
+    }
+
+    /// Parse and merge the editor's YAML, then hand the merged document to the
+    /// kernel. Local parse/merge errors keep the editor open; a kernel rejection
+    /// is reported asynchronously and the text remains in the draft file.
+    fn apply_override_editor(&mut self, editor: &mut YamlEditorModal) -> bool {
+        let text = editor.text();
+        let overlay: serde_yaml::Value = match serde_yaml::from_str(&text) {
+            Ok(value) => value,
+            Err(error) => {
+                editor.error = Some(format!("YAML 解析失败: {error}"));
+                return true;
+            }
+        };
+        let mut base = match load_yaml(&self.config_path) {
+            Ok(value) => value,
+            Err(error) => {
+                editor.error = Some(format!("读取当前配置失败: {error:#}"));
+                return true;
+            }
+        };
+        let applied = match merge_override(&mut base, &overlay) {
+            Ok(applied) => applied,
+            Err(error) => {
+                editor.error = Some(format!("{error:#}"));
+                return true;
+            }
+        };
+        let Some(client) = self.client.clone() else {
+            editor.error = Some("内核未运行，无法应用覆写".into());
+            return true;
+        };
+        let yaml = match yaml_string(&base) {
+            Ok(yaml) => yaml,
+            Err(error) => {
+                editor.error = Some(format!("序列化配置失败: {error:#}"));
+                return true;
+            }
+        };
+        // Keep the draft so a rejected kernel reload does not lose the edits.
+        let _ = std::fs::write(Self::override_draft_path(), editor.text());
+        self.toast_info("正在应用 YAML 覆写…");
+        self.spawn_request(async move {
+            match client.put_config_yaml(&yaml).await {
+                Ok(_) => Event::Success(format!("覆写已应用：{}", applied.join(", "))),
+                Err(error) => Event::Error(format!("覆写应用失败: {error:#}")),
+            }
+        });
+        false
+    }
+
+    fn handle_yaml_editor_key(&mut self, editor: &mut YamlEditorModal, key: KeyEvent) -> bool {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        if ctrl && matches!(key.code, KeyCode::Char('s') | KeyCode::Char('S')) {
+            return self.apply_override_editor(editor);
+        }
+        match key.code {
+            KeyCode::Esc => false,
+            KeyCode::Enter => {
+                editor.newline();
+                true
+            }
+            KeyCode::Tab | KeyCode::BackTab => {
+                editor.insert_tab();
+                true
+            }
+            KeyCode::Backspace => {
+                editor.backspace();
+                true
+            }
+            KeyCode::Delete => {
+                editor.delete();
+                true
+            }
+            KeyCode::Left => {
+                editor.left();
+                true
+            }
+            KeyCode::Right => {
+                editor.right();
+                true
+            }
+            KeyCode::Up => {
+                editor.up();
+                true
+            }
+            KeyCode::Down => {
+                editor.down();
+                true
+            }
+            KeyCode::Home => {
+                editor.home();
+                true
+            }
+            KeyCode::End => {
+                editor.end();
+                true
+            }
+            KeyCode::PageUp => {
+                editor.page_up(10);
+                true
+            }
+            KeyCode::PageDown => {
+                editor.page_down(10);
+                true
+            }
+            KeyCode::Char(ch) if !ctrl && !alt => {
+                editor.insert_char(ch);
+                true
+            }
+            _ => true,
+        }
     }
 
     fn submit_save(&mut self, form: &mut FormModal, page: SettingsPage) -> bool {
@@ -3875,6 +4035,18 @@ fn rules_override_modal() -> FormModal {
     )
 }
 
+fn override_template() -> String {
+    [
+        "# YAML 覆写：深度合并到当前配置",
+        "# +rules: 前置插入 · rules+: 追加 · dns!: 强制替换整个对象",
+        "#",
+        "# +rules:",
+        "#   - DOMAIN-SUFFIX,example.com,DIRECT",
+        "",
+    ]
+    .join("\n")
+}
+
 fn help_modal() -> InfoModal {
     InfoModal {
         title: "快捷键".into(),
@@ -3904,8 +4076,10 @@ fn help_modal() -> InfoModal {
             "  a 新增 · e 编辑 · d 删除代理组",
             "",
             "规则",
-            "  ↑↓ 选择 · a 新增 · e 编辑 · d 删除 · o 从文件覆写 · J/K 下移/上移 · 空格 禁用",
+            "  ↑↓ 选择 · a 新增 · e 编辑 · d 删除 · o 编辑 YAML 覆写 · O 从文件覆写 · J/K 下移/上移 · 空格 禁用",
             "  f 过滤 · c 清除过滤",
+            "  YAML 覆写：+rules: 前置插入 · rules+: 追加 · dns!: 强制替换整个对象",
+            "  覆写会深度合并到当前配置；Ctrl+S 应用，Esc 取消",
             "",
             "外部资源 / GeoData",
             "  ←→ 切换 GeoData / 代理提供者 / 规则提供者 · g 直达 GeoData · ↑↓ 选择 · Enter 刷新",
