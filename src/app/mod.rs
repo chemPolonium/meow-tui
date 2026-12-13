@@ -2482,7 +2482,7 @@ impl App {
                 self.toast_info("已清除规则过滤器");
             }
             KeyCode::Char('a') => self.modal = Some(Modal::Form(rule_modal(None, None))),
-            KeyCode::Char('O') => self.open_rule_files(),
+            KeyCode::Char('o') => self.open_rule_files(),
             KeyCode::Char('e') => {
                 let modal = self.selected_rule().map(|rule| {
                     let raw = self.raw_rule_line(rule);
@@ -4374,7 +4374,7 @@ fn help_modal() -> InfoModal {
             "  a 新增 · e 编辑 · d 删除代理组",
             "",
             "规则",
-            "  ↑↓ 选择 · a 新增 · e 编辑 · d 删除 · O 规则文件 · J/K 下移/上移 · 空格 禁用",
+            "  ↑↓ 选择 · a 新增 · e 编辑 · d 删除 · o 规则文件 · J/K 下移/上移 · 空格 禁用",
             "  f 过滤 · c 清除过滤",
             "  规则文件：空格 开关 · e 编辑内容 · r 重命名 · J/K 排序",
             "  启用的规则文件按顺序合并，并替换当前全部规则",

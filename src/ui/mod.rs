@@ -1755,7 +1755,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
             ("a", "新增"),
             ("e", "编辑"),
             ("f", "过滤"),
-            ("O", "规则文件"),
+            ("o", "规则文件"),
             ("J/K", "排序"),
         ],
         Tab::Resources => {
