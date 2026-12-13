@@ -1,0 +1,89 @@
+[package]
+name = "meow-tui"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.91"
+description = "A ratatui TUI client with the meow-rs proxy kernel embedded as a library"
+license = "MIT"
+
+[features]
+# The default build keeps the commonly used protocols. For a much smaller
+# binary build with only the protocols you need, for example:
+#   cargo build --release --no-default-features --features anytls
+default = ["ss", "ss-obfs", "trojan", "vless", "vmess", "snell", "anytls"]
+ss = ["meow-config/ss", "meow-proxy/ss"]
+ss-obfs = ["ss", "meow-config/ss-obfs", "meow-proxy/ss-obfs"]
+trojan = ["meow-config/trojan", "meow-proxy/trojan"]
+vless = ["meow-config/vless", "meow-proxy/vless"]
+vmess = ["meow-config/vmess", "meow-proxy/vmess"]
+snell = ["meow-config/snell", "meow-proxy/snell"]
+anytls = ["meow-config/anytls", "meow-proxy/anytls"]
+# Opt in to the heavier meow-rs protocol bundle (QUIC/Hysteria2, XTLS Vision,
+# mux, WireGuard, DoQ/HTTP3 DNS).
+full-protocols = [
+    "ss",
+    "ss-obfs",
+    "trojan",
+    "vless",
+    "vmess",
+    "snell",
+    "anytls",
+    "meow-config/hysteria2",
+    "meow-proxy/hysteria2",
+    "meow-config/vless-vision",
+    "meow-config/vless-encryption",
+    "meow-config/mux",
+    "meow-proxy/mux",
+    "meow-config/wireguard",
+    "meow-proxy/wireguard",
+    "meow-config/dns-quic",
+    "meow-dns/quic-dns",
+]
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+crossterm = { version = "0.29", features = ["event-stream"] }
+dashmap = "6"
+dirs = "6"
+futures = "0.3"
+meow-api = { version = "=0.31.1", default-features = false }
+meow-common = "=0.31.1"
+meow-config = { version = "=0.31.1", default-features = false }
+meow-dns = { version = "=0.31.1", default-features = false, features = [
+    "dns-server",
+    "encrypted",
+    "doh-h2",
+] }
+meow-listener = { version = "=0.31.1", default-features = false, features = [
+    "listener-mixed",
+] }
+meow-proxy = { version = "=0.31.1", default-features = false }
+meow-tunnel = "=0.31.1"
+parking_lot = "0.12"
+percent-encoding = "2"
+ratatui = "0.30"
+reqwest = { version = "0.13", default-features = false, features = ["json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-appender = "0.2"
+tracing-subscriber = "0.3"
+unicode-width = "0.2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
+
+# The embedded meow-rs kernel pulls in BoringSSL and several protocol stacks,
+# so the default release build is naturally much larger than a plain ratatui
+# app. Optimise the Rust half for size and let LTO drop unreachable code.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+opt-level = "s"
+strip = "symbols"

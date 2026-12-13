@@ -1,0 +1,20 @@
+/target
+
+# Local runtime configuration and state (may contain subscriptions,
+# proxy credentials, API secrets and control tokens).
+/config.yaml
+/config.yaml.*
+/daemon.json
+/selector-cache.json
+/logs/
+
+# Geo databases are large downloaded artifacts.
+*.mmdb
+/geosite.dat
+
+# Local secrets / logs.
+.env
+.env.*
+*.log
+*.pem
+*.key
