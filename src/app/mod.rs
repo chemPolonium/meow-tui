@@ -3385,12 +3385,26 @@ impl App {
 
     fn apply_rule_files(&mut self) {
         let files = rule_files::load();
-        let (rules, contributing) = rule_files::enabled_rules(&files);
+        let state = rule_files::load_state();
+        let current = rule_files::rules_from_config(&self.config_path);
+        let base = if state.base.is_empty() && state.applied.is_empty() {
+            // First managed apply: the current rules are the baseline.
+            current.clone()
+        } else if current != state.applied {
+            // Rules were edited outside the manager. Remove the rules this
+            // manager contributed last time to recover the baseline.
+            let mut base = current.clone();
+            rule_files::remove_contributed(&mut base, &state.contributed);
+            base
+        } else {
+            state.base.clone()
+        };
+        let (rules, contributed, contributing) = rule_files::apply_files(&base, &files);
         if rules.is_empty() {
             self.toast_err(if files.iter().any(|file| file.enabled) {
-                "启用的规则文件没有有效规则"
+                "启用的规则文件没有有效规则，且没有可恢复的基线规则"
             } else {
-                "没有启用的规则文件"
+                "没有启用的规则文件，且没有可恢复的基线规则"
             });
             return;
         }
@@ -3399,12 +3413,22 @@ impl App {
             return;
         };
         let count = rules.len();
-        self.toast_info(format!(
-            "正在应用 {contributing} 个规则文件（{count} 条规则）…"
-        ));
+        let state = rule_files::RuleState {
+            base,
+            applied: rules.clone(),
+            contributed,
+        };
+        self.toast_info(if contributing == 0 {
+            format!("正在恢复基线规则（{count} 条）…")
+        } else {
+            format!("正在应用 {contributing} 个规则文件（{count} 条规则）…")
+        });
         self.spawn_request(async move {
             match client.replace_rules(rules).await {
-                Ok(()) => Event::Success(format!("规则文件已应用：{count} 条规则")),
+                Ok(()) => match rule_files::save_state(&state) {
+                    Ok(()) => Event::Success(format!("规则已应用：{count} 条")),
+                    Err(error) => Event::Error(format!("规则已应用，但保存基线失败: {error:#}")),
+                },
                 Err(error) => Event::Error(format!("应用规则文件失败: {error:#}")),
             }
         });
@@ -3443,11 +3467,7 @@ impl App {
             return;
         }
         manager.error = None;
-        if manager.files.iter().any(|file| file.enabled) {
-            self.apply_rule_files();
-        } else {
-            self.toast_info("没有启用的规则文件；当前规则保持不变");
-        }
+        self.apply_rule_files();
     }
 
     fn move_rule_file(&mut self, manager: &mut RuleFilesModal, down: bool) {
@@ -3498,6 +3518,26 @@ impl App {
             }
             KeyCode::Char(' ') => {
                 self.toggle_rule_file(manager);
+                true
+            }
+            KeyCode::Char('b') => {
+                let base = rule_files::rules_from_config(&self.config_path);
+                if base.is_empty() {
+                    manager.error = Some("当前配置没有规则，无法建立基线".into());
+                    return true;
+                }
+                let state = rule_files::RuleState {
+                    base: base.clone(),
+                    applied: base,
+                    contributed: Vec::new(),
+                };
+                match rule_files::save_state(&state) {
+                    Ok(()) => {
+                        manager.error = None;
+                        self.toast_info("已将当前规则设为基线");
+                    }
+                    Err(error) => manager.error = Some(format!("{error:#}")),
+                }
                 true
             }
             KeyCode::Char('a') => {
@@ -3782,10 +3822,8 @@ impl App {
                 rule_files::remove_content(id);
                 let _ = rule_files::save_meta(&files);
                 self.open_rule_files();
-                if was_enabled && files.iter().any(|file| file.enabled) {
+                if was_enabled {
                     self.apply_rule_files();
-                } else if was_enabled {
-                    self.toast_info("规则文件已删除；当前规则保持不变");
                 }
             }
             ConfirmAction::RestartKernel => self.restart_kernel(),
@@ -4376,8 +4414,8 @@ fn help_modal() -> InfoModal {
             "规则",
             "  ↑↓ 选择 · a 新增 · e 编辑 · d 删除 · o 规则文件 · J/K 下移/上移 · 空格 禁用",
             "  f 过滤 · c 清除过滤",
-            "  规则文件：空格 开关 · e 编辑内容 · r 重命名 · J/K 排序",
-            "  启用的规则文件按顺序合并，并替换当前全部规则",
+            "  规则文件：空格 开关 · e 编辑内容 · r 重命名 · J/K 排序 · b 设基线",
+            "  +rules: 前置到基线 · rules+: 追加 · rules: 替换；不会重复叠加",
             "",
             "外部资源 / GeoData",
             "  ←→ 切换 GeoData / 代理提供者 / 规则提供者 · g 直达 GeoData · ↑↓ 选择 · Enter 刷新",

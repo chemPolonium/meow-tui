@@ -2149,12 +2149,12 @@ fn draw_rule_files(frame: &mut Frame, area: Rect, manager: &mut RuleFilesModal) 
             } else {
                 Span::styled("○ 关", Style::default().fg(MUTED))
             };
-            let kind = rule_file_kind(&file.content);
+            let mode = crate::rule_files::rule_mode(&file.content).label();
             let cells = match tier {
                 2 => vec![
                     Cell::from(Line::from(toggle)),
                     Cell::from(file.name.clone()),
-                    Cell::from(kind),
+                    Cell::from(mode),
                     Cell::from(file.rule_count().to_string()),
                     Cell::from(format_ts(file.updated)),
                 ],
@@ -2188,7 +2188,7 @@ fn draw_rule_files(frame: &mut Frame, area: Rect, manager: &mut RuleFilesModal) 
                 Constraint::Length(8),
                 Constraint::Length(14),
             ],
-            &["开关", "名称", "格式", "规则数", "更新时间"],
+            &["开关", "名称", "模式", "规则数", "更新时间"],
         ),
         1 => (
             vec![
@@ -2250,28 +2250,13 @@ fn draw_rule_files(frame: &mut Frame, area: Rect, manager: &mut RuleFilesModal) 
     } else {
         Line::from(Span::styled(
             truncate(
-                " ↑↓ 选择 · 空格 开关 · a 新增 · e 编辑内容 · r 重命名 · d 删除 · J/K 排序 · Esc 关闭",
+                " ↑↓ 选择 · 空格 开关 · a 新增 · e 编辑内容 · r 重命名 · d 删除 · J/K 排序 · b 基线 · Esc 关闭",
                 footer_area.width as usize,
             ),
             Style::default().fg(MUTED),
         ))
     };
     frame.render_widget(Paragraph::new(footer), footer_area);
-}
-
-fn rule_file_kind(content: &str) -> &'static str {
-    content
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty() && !line.starts_with('#'))
-        .map(|line| {
-            if line.starts_with("- ") || line.contains(':') {
-                "YAML"
-            } else {
-                "TEXT"
-            }
-        })
-        .unwrap_or("TEXT")
 }
 
 fn draw_yaml_editor(frame: &mut Frame, area: Rect, editor: &mut YamlEditorModal) {

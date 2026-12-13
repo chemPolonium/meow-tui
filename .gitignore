@@ -9,6 +9,7 @@
 /override.yaml
 /rule-files.json
 /rule-files/
+/rule-state.json
 /logs/
 
 # Geo databases are large downloaded artifacts.

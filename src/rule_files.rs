@@ -130,36 +130,61 @@ pub fn validate_name(files: &[RuleFile], name: &str, except: Option<&str>) -> Re
     Ok(name.to_string())
 }
 
-/// Parse a rule file. Accepts either a plain one-rule-per-line list or a YAML
-/// document with a `rules:` / `+rules:` sequence (the format used by override
-/// snippets), so pasted Clash Party rule blocks work unchanged.
-pub fn parse_rules(text: &str) -> Vec<String> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuleMode {
+    Replace,
+    Prepend,
+    Append,
+}
+
+impl RuleMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            RuleMode::Replace => "替换",
+            RuleMode::Prepend => "前置",
+            RuleMode::Append => "追加",
+        }
+    }
+}
+
+/// Parse a rule file and its merge mode. YAML `+rules:` prepends, `rules+:`
+/// appends, `rules:`/a bare sequence/plain text replaces.
+pub fn parse_rule_set(text: &str) -> (RuleMode, Vec<String>) {
     if let Ok(value) = serde_yaml::from_str::<serde_yaml::Value>(text) {
         match value {
             serde_yaml::Value::Sequence(sequence) => {
-                return sequence
-                    .iter()
-                    .filter_map(|item| item.as_str().map(str::to_string))
-                    .collect();
+                return (RuleMode::Replace, rule_strings(&sequence));
             }
             serde_yaml::Value::Mapping(mapping) => {
-                for key in ["+rules", "rules"] {
+                for (key, mode) in [
+                    ("+rules", RuleMode::Prepend),
+                    ("rules+", RuleMode::Append),
+                    ("rules", RuleMode::Replace),
+                ] {
                     if let Some(serde_yaml::Value::Sequence(sequence)) =
                         mapping.get(serde_yaml::Value::String(key.to_string()))
                     {
-                        return sequence
-                            .iter()
-                            .filter_map(|item| item.as_str().map(str::to_string))
-                            .collect();
+                        return (mode, rule_strings(sequence));
                     }
                 }
                 // A YAML mapping without rules is not a rule file; do not
                 // reinterpret its keys as rule lines.
-                return Vec::new();
+                return (RuleMode::Replace, Vec::new());
             }
             _ => {}
         }
     }
+    (RuleMode::Replace, line_rules(text))
+}
+
+fn rule_strings(sequence: &[serde_yaml::Value]) -> Vec<String> {
+    sequence
+        .iter()
+        .filter_map(|item| item.as_str().map(str::to_string))
+        .collect()
+}
+
+fn line_rules(text: &str) -> Vec<String> {
     text.lines()
         .map(str::trim)
         .map(|line| line.strip_prefix("- ").unwrap_or(line))
@@ -168,19 +193,94 @@ pub fn parse_rules(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// Concatenate enabled files in list order. Returns the rules and the number of
-/// enabled files that contributed at least one rule.
-pub fn enabled_rules(files: &[RuleFile]) -> (Vec<String>, usize) {
-    let mut rules = Vec::new();
+pub fn parse_rules(text: &str) -> Vec<String> {
+    parse_rule_set(text).1
+}
+
+pub fn rule_mode(text: &str) -> RuleMode {
+    parse_rule_set(text).0
+}
+
+/// Apply enabled files to `base` in list order. Returns the resulting rules, the
+/// rules added by prepend/append files (used to recover the base after external
+/// edits), and the number of files that contributed rules.
+pub fn apply_files(base: &[String], files: &[RuleFile]) -> (Vec<String>, Vec<String>, usize) {
+    let mut rules = base.to_vec();
+    let mut contributed = Vec::new();
     let mut contributing = 0;
     for file in files.iter().filter(|file| file.enabled) {
-        let parsed = parse_rules(&file.content);
-        if !parsed.is_empty() {
-            contributing += 1;
+        let (mode, parsed) = parse_rule_set(&file.content);
+        if parsed.is_empty() {
+            continue;
         }
-        rules.extend(parsed);
+        contributing += 1;
+        match mode {
+            RuleMode::Replace => {
+                rules = parsed;
+                contributed.clear();
+            }
+            RuleMode::Prepend => {
+                let mut merged = parsed.clone();
+                merged.extend(rules);
+                rules = merged;
+                contributed.extend(parsed);
+            }
+            RuleMode::Append => {
+                rules.extend(parsed.iter().cloned());
+                contributed.extend(parsed);
+            }
+        }
     }
-    (rules, contributing)
+    (rules, contributed, contributing)
+}
+
+pub fn remove_contributed(rules: &mut Vec<String>, contributed: &[String]) {
+    for rule in contributed {
+        if let Some(index) = rules.iter().position(|item| item == rule) {
+            rules.remove(index);
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RuleState {
+    pub base: Vec<String>,
+    pub applied: Vec<String>,
+    pub contributed: Vec<String>,
+}
+
+fn state_path() -> PathBuf {
+    crate::app_dir().join("rule-state.json")
+}
+
+pub fn load_state() -> RuleState {
+    let Ok(text) = std::fs::read_to_string(state_path()) else {
+        return RuleState::default();
+    };
+    serde_json::from_str(&text).unwrap_or_default()
+}
+
+pub fn save_state(state: &RuleState) -> Result<()> {
+    let text = serde_json::to_string_pretty(state)?;
+    if let Some(parent) = state_path().parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(state_path(), text).context("写入规则基线失败")
+}
+
+/// Read the current `rules:` sequence from a config file.
+pub fn rules_from_config(path: &std::path::Path) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(value) = serde_yaml::from_str::<serde_yaml::Value>(&text) else {
+        return Vec::new();
+    };
+    value
+        .get("rules")
+        .and_then(serde_yaml::Value::as_sequence)
+        .map(|sequence| rule_strings(sequence))
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -213,32 +313,61 @@ mod tests {
     }
 
     #[test]
-    fn enabled_files_concatenate_in_order() {
+    fn detects_prepend_append_and_replace_modes() {
+        assert_eq!(
+            parse_rule_set("+rules:\n  - DOMAIN,a.com,DIRECT\n"),
+            (RuleMode::Prepend, vec!["DOMAIN,a.com,DIRECT".to_string()])
+        );
+        assert_eq!(
+            parse_rule_set("rules+:\n  - DOMAIN,b.com,DIRECT\n").0,
+            RuleMode::Append
+        );
+        assert_eq!(
+            parse_rule_set("rules:\n  - DOMAIN,c.com,DIRECT\n").0,
+            RuleMode::Replace
+        );
+        assert_eq!(parse_rule_set("DOMAIN,d.com,DIRECT\n").0, RuleMode::Replace);
+    }
+
+    #[test]
+    fn applies_prepend_append_and_replace_to_a_base() {
+        let base = vec!["MATCH,DIRECT".to_string()];
         let files = vec![
             RuleFile {
                 id: "a".into(),
                 name: "A".into(),
                 enabled: true,
-                content: "DOMAIN,a.com,DIRECT\n".into(),
+                content: "+rules:\n  - DOMAIN,a.com,DIRECT\n".into(),
                 updated: None,
             },
             RuleFile {
                 id: "b".into(),
                 name: "B".into(),
-                enabled: false,
-                content: "DOMAIN,b.com,DIRECT\n".into(),
+                enabled: true,
+                content: "rules+:\n  - DOMAIN,b.com,Proxy\n".into(),
                 updated: None,
             },
             RuleFile {
                 id: "c".into(),
                 name: "C".into(),
-                enabled: true,
-                content: "DOMAIN,c.com,Proxy\n".into(),
+                enabled: false,
+                content: "rules:\n  - DOMAIN,c.com,DIRECT\n".into(),
                 updated: None,
             },
         ];
-        let (rules, count) = enabled_rules(&files);
-        assert_eq!(rules, vec!["DOMAIN,a.com,DIRECT", "DOMAIN,c.com,Proxy"]);
+        let (rules, contributed, count) = apply_files(&base, &files);
+        assert_eq!(
+            rules,
+            vec!["DOMAIN,a.com,DIRECT", "MATCH,DIRECT", "DOMAIN,b.com,Proxy"]
+        );
+        assert_eq!(
+            contributed,
+            vec!["DOMAIN,a.com,DIRECT", "DOMAIN,b.com,Proxy"]
+        );
         assert_eq!(count, 2);
+
+        let mut current = rules;
+        remove_contributed(&mut current, &contributed);
+        assert_eq!(current, base);
     }
 }
