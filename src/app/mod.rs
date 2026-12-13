@@ -18,7 +18,7 @@ use ratatui::widgets::TableState;
 use serde_json::Value;
 use tokio::sync::{broadcast, mpsc};
 
-use crate::api::config_edit::{load_yaml, merge_override, yaml_string};
+use crate::api::config_edit::{load_yaml, yaml_string};
 use crate::api::subscription::{CertVerifyMode, ProxyTlsMode, SubscriptionMeta};
 use crate::api::{
     human_bytes, proxy_provider_rows, rule_provider_rows, AddSubscription, Connection, Connections,
@@ -2482,7 +2482,6 @@ impl App {
                 self.toast_info("已清除规则过滤器");
             }
             KeyCode::Char('a') => self.modal = Some(Modal::Form(rule_modal(None, None))),
-            KeyCode::Char('o') => self.open_override_editor(),
             KeyCode::Char('O') => self.open_rule_files(),
             KeyCode::Char('e') => {
                 let modal = self.selected_rule().map(|rule| {
@@ -3366,15 +3365,6 @@ impl App {
         false
     }
 
-    fn open_override_editor(&mut self) {
-        let text = std::fs::read_to_string(Self::override_draft_path())
-            .unwrap_or_else(|_| override_template());
-        self.modal = Some(Modal::YamlEditor(YamlEditorModal::new(
-            "编辑覆写配置",
-            text,
-        )));
-    }
-
     fn open_rule_files(&mut self) {
         self.modal = Some(Modal::RuleFiles(RuleFilesModal::new(rule_files::load())));
     }
@@ -3422,7 +3412,8 @@ impl App {
 
     fn save_rule_file_editor(&mut self, editor: &mut YamlEditorModal) -> bool {
         let Some(id) = editor.rule_file_id.clone() else {
-            return self.apply_override_editor(editor);
+            editor.error = Some("没有目标规则文件".into());
+            return true;
         };
         let mut files = rule_files::load();
         let Some(index) = files.iter().position(|file| file.id == id) else {
@@ -3607,59 +3598,6 @@ impl App {
         false
     }
 
-    fn override_draft_path() -> PathBuf {
-        crate::app_dir().join("override.yaml")
-    }
-
-    /// Parse and merge the editor's YAML, then hand the merged document to the
-    /// kernel. Local parse/merge errors keep the editor open; a kernel rejection
-    /// is reported asynchronously and the text remains in the draft file.
-    fn apply_override_editor(&mut self, editor: &mut YamlEditorModal) -> bool {
-        let text = editor.text();
-        let overlay: serde_yaml::Value = match serde_yaml::from_str(&text) {
-            Ok(value) => value,
-            Err(error) => {
-                editor.error = Some(format!("YAML 解析失败: {error}"));
-                return true;
-            }
-        };
-        let mut base = match load_yaml(&self.config_path) {
-            Ok(value) => value,
-            Err(error) => {
-                editor.error = Some(format!("读取当前配置失败: {error:#}"));
-                return true;
-            }
-        };
-        let applied = match merge_override(&mut base, &overlay) {
-            Ok(applied) => applied,
-            Err(error) => {
-                editor.error = Some(format!("{error:#}"));
-                return true;
-            }
-        };
-        let Some(client) = self.client.clone() else {
-            editor.error = Some("内核未运行，无法应用覆写".into());
-            return true;
-        };
-        let yaml = match yaml_string(&base) {
-            Ok(yaml) => yaml,
-            Err(error) => {
-                editor.error = Some(format!("序列化配置失败: {error:#}"));
-                return true;
-            }
-        };
-        // Keep the draft so a rejected kernel reload does not lose the edits.
-        let _ = std::fs::write(Self::override_draft_path(), editor.text());
-        self.toast_info("正在应用 YAML 覆写…");
-        self.spawn_request(async move {
-            match client.put_config_yaml(&yaml).await {
-                Ok(_) => Event::Success(format!("覆写已应用：{}", applied.join(", "))),
-                Err(error) => Event::Error(format!("覆写应用失败: {error:#}")),
-            }
-        });
-        false
-    }
-
     fn handle_yaml_editor_key(&mut self, editor: &mut YamlEditorModal, key: KeyEvent) -> bool {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
@@ -3667,7 +3605,8 @@ impl App {
             if editor.rule_file_id.is_some() {
                 return self.save_rule_file_editor(editor);
             }
-            return self.apply_override_editor(editor);
+            editor.error = Some("没有目标规则文件；请从规则文件管理器打开编辑".into());
+            return true;
         }
         match key.code {
             KeyCode::Esc => false,
@@ -4390,18 +4329,6 @@ fn rule_modal(rule: Option<&RuleRow>, raw: Option<String>) -> FormModal {
     )
 }
 
-fn override_template() -> String {
-    [
-        "# YAML 覆写：深度合并到当前配置",
-        "# +rules: 前置插入 · rules+: 追加 · dns!: 强制替换整个对象",
-        "#",
-        "# +rules:",
-        "#   - DOMAIN-SUFFIX,example.com,DIRECT",
-        "",
-    ]
-    .join("\n")
-}
-
 fn rule_file_name_modal(title: &str, action: FormAction, name: &str) -> FormModal {
     FormModal::new(
         title,
@@ -4410,7 +4337,7 @@ fn rule_file_name_modal(title: &str, action: FormAction, name: &str) -> FormModa
             "名称",
             name,
             FieldKind::Text,
-            "显示在规则文件列表中；具体内容按 e 编辑",
+            "显示在规则文件列表中；保存后在管理器里按 e 编辑内容",
         )],
         action,
         "Ctrl+S 保存",
@@ -4447,10 +4374,8 @@ fn help_modal() -> InfoModal {
             "  a 新增 · e 编辑 · d 删除代理组",
             "",
             "规则",
-            "  ↑↓ 选择 · a 新增 · e 编辑 · d 删除 · o 编辑 YAML 覆写 · O 规则文件 · J/K 下移/上移 · 空格 禁用",
+            "  ↑↓ 选择 · a 新增 · e 编辑 · d 删除 · O 规则文件 · J/K 下移/上移 · 空格 禁用",
             "  f 过滤 · c 清除过滤",
-            "  YAML 覆写：+rules: 前置插入 · rules+: 追加 · dns!: 强制替换整个对象",
-            "  覆写会深度合并到当前配置；Ctrl+S 应用，Esc 取消",
             "  规则文件：空格 开关 · e 编辑内容 · r 重命名 · J/K 排序",
             "  启用的规则文件按顺序合并，并替换当前全部规则",
             "",

@@ -135,21 +135,29 @@ pub fn validate_name(files: &[RuleFile], name: &str, except: Option<&str>) -> Re
 /// snippets), so pasted Clash Party rule blocks work unchanged.
 pub fn parse_rules(text: &str) -> Vec<String> {
     if let Ok(value) = serde_yaml::from_str::<serde_yaml::Value>(text) {
-        let sequence = match value {
-            serde_yaml::Value::Sequence(sequence) => Some(sequence),
-            serde_yaml::Value::Mapping(mapping) => ["+rules", "rules"].iter().find_map(|key| {
-                match mapping.get(serde_yaml::Value::String((*key).to_string())) {
-                    Some(serde_yaml::Value::Sequence(sequence)) => Some(sequence.clone()),
-                    _ => None,
+        match value {
+            serde_yaml::Value::Sequence(sequence) => {
+                return sequence
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_string))
+                    .collect();
+            }
+            serde_yaml::Value::Mapping(mapping) => {
+                for key in ["+rules", "rules"] {
+                    if let Some(serde_yaml::Value::Sequence(sequence)) =
+                        mapping.get(serde_yaml::Value::String(key.to_string()))
+                    {
+                        return sequence
+                            .iter()
+                            .filter_map(|item| item.as_str().map(str::to_string))
+                            .collect();
+                    }
                 }
-            }),
-            _ => None,
-        };
-        if let Some(sequence) = sequence {
-            return sequence
-                .iter()
-                .filter_map(|item| item.as_str().map(str::to_string))
-                .collect();
+                // A YAML mapping without rules is not a rule file; do not
+                // reinterpret its keys as rule lines.
+                return Vec::new();
+            }
+            _ => {}
         }
     }
     text.lines()
@@ -196,6 +204,12 @@ mod tests {
             parse_rules(text),
             vec!["DOMAIN,a.com,DIRECT", "DOMAIN-SUFFIX,b.com,Proxy"]
         );
+    }
+
+    #[test]
+    fn ignores_non_rule_yaml_mappings() {
+        assert!(parse_rules("dns!:\n  enable: false\n").is_empty());
+        assert!(parse_rules("proxies:\n  - {name: demo}\n").is_empty());
     }
 
     #[test]

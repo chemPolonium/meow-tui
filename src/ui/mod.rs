@@ -1755,7 +1755,6 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
             ("a", "新增"),
             ("e", "编辑"),
             ("f", "过滤"),
-            ("o", "覆写"),
             ("O", "规则文件"),
             ("J/K", "排序"),
         ],
@@ -3244,7 +3243,7 @@ mod tests {
         let mut app = App::for_test(PathBuf::from("config.example.yaml"));
         app.toast = None;
         app.modal = Some(Modal::YamlEditor(YamlEditorModal::new(
-            "编辑覆写配置",
+            "编辑规则文件",
             "# 注释\n+rules:\n  - DOMAIN-SUFFIX,example.com,DIRECT",
         )));
         let backend = ratatui::backend::TestBackend::new(100, 30);
@@ -3258,7 +3257,7 @@ mod tests {
             .map(|cell| cell.symbol())
             .collect();
         let compact: String = text.chars().filter(|ch| !ch.is_whitespace()).collect();
-        assert!(compact.contains("编辑覆写配置"), "{text}");
+        assert!(compact.contains("编辑规则文件"), "{text}");
         assert!(compact.contains("+rules:"), "{text}");
         assert!(compact.contains("DOMAIN-SUFFIX"), "{text}");
         assert!(compact.contains("1"), "{text}");
@@ -3388,7 +3387,7 @@ mod tests {
         }
 
         app.modal = Some(Modal::YamlEditor(YamlEditorModal::new(
-            "编辑覆写配置",
+            "编辑规则文件",
             "+rules:\n  - MATCH,DIRECT\n",
         )));
         narrow.draw(|frame| draw(frame, &mut app)).unwrap();
