@@ -1382,13 +1382,14 @@ enum SettingsKind {
 }
 
 fn draw_settings(frame: &mut Frame, area: Rect, app: &mut App, kind: SettingsKind) {
+    let hint_height = if area.height >= 14 { 2 } else { 1 };
     let (body, hint_area) = if kind == SettingsKind::Kernel {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Length(8),
                 Constraint::Min(4),
-                Constraint::Length(1),
+                Constraint::Length(hint_height),
             ])
             .split(area);
         draw_daemon_panel(frame, chunks[0], app);
@@ -1396,10 +1397,48 @@ fn draw_settings(frame: &mut Frame, area: Rect, app: &mut App, kind: SettingsKin
     } else {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([Constraint::Min(4), Constraint::Length(1)])
+            .constraints([Constraint::Min(4), Constraint::Length(hint_height)])
             .split(area);
         (chunks[0], chunks[1])
     };
+
+    // Read the selected row before borrowing its form mutably for rendering.
+    let (kind_id, selected, selected_hint) = match kind {
+        SettingsKind::Kernel => (
+            0,
+            app.kernel_form.selected,
+            app.kernel_form
+                .fields
+                .get(app.kernel_form.selected)
+                .map(|field| field.hint.clone())
+                .unwrap_or_default(),
+        ),
+        SettingsKind::Dns => (
+            1,
+            app.dns_form.selected,
+            app.dns_form
+                .fields
+                .get(app.dns_form.selected)
+                .map(|field| field.hint.clone())
+                .unwrap_or_default(),
+        ),
+        SettingsKind::Sniffer => (
+            2,
+            app.sniffer_form.selected,
+            app.sniffer_form
+                .fields
+                .get(app.sniffer_form.selected)
+                .map(|field| field.hint.clone())
+                .unwrap_or_default(),
+        ),
+    };
+    let hint_key = (kind_id, selected);
+    if app.hint_key != hint_key {
+        app.hint_key = hint_key;
+        app.hint_epoch = app.ui_tick;
+    }
+    let hint_elapsed = app.ui_tick.saturating_sub(app.hint_epoch);
+    let dirty = app.current_settings_dirty();
 
     let inline = app.inline_edit_value();
     let (title, state) = match kind {
@@ -1465,26 +1504,49 @@ fn draw_settings(frame: &mut Frame, area: Rect, app: &mut App, kind: SettingsKin
         &mut table_state_from(state.selected.saturating_sub(start)),
     );
 
-    let hint = match kind {
-        SettingsKind::Kernel => {
-            "Enter 编辑 / Ctrl+S 保存 · 端口、监听地址修改后按 R 重启；后台模式请先按 x 切回内嵌。"
-        }
-        SettingsKind::Dns => {
-            "Enter 编辑 / Ctrl+S 保存 · DNS 修改会触发热重建；监听地址变更会尝试重新绑定。"
-        }
-        SettingsKind::Sniffer => {
-            "Enter 编辑 / Ctrl+S 保存 · 嗅探对新建连接生效；已有连接不会重新嗅探。"
-        }
-    };
-    let line = if app.current_settings_dirty() {
-        Line::from(vec![
-            Span::styled("● 未保存 · ", Style::default().fg(YELLOW)),
-            Span::styled(hint, Style::default().fg(MUTED)),
+    let hint_lines = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints(vec![
+            Constraint::Length(1);
+            hint_area.height.max(1) as usize
         ])
+        .split(hint_area);
+
+    let prefix = if dirty { "● 未保存  " } else { "" };
+    let label = "说明  ";
+    let prefix_width = display_width(prefix) + display_width(label);
+    let text_width = (hint_area.width as usize).saturating_sub(prefix_width);
+    let hint_text = if selected_hint.is_empty() {
+        "—".to_string()
     } else {
-        Line::from(Span::styled(hint, Style::default().fg(MUTED)))
+        selected_hint
     };
-    frame.render_widget(Paragraph::new(line), hint_area);
+    let mut spans = Vec::new();
+    if dirty {
+        spans.push(Span::styled(prefix, Style::default().fg(YELLOW)));
+    }
+    spans.push(Span::styled(label, Style::default().fg(MUTED)));
+    spans.push(Span::styled(
+        marquee(&hint_text, text_width, hint_elapsed),
+        Style::default().fg(TEXT),
+    ));
+    frame.render_widget(Paragraph::new(Line::from(spans)), hint_lines[0]);
+
+    if hint_lines.len() > 1 {
+        let page_hint = match kind {
+            SettingsKind::Kernel => "端口/监听地址修改后按 R 重启；后台模式请先按 x 切回内嵌。",
+            SettingsKind::Dns => "DNS 修改会触发热重建；监听地址变更会尝试重新绑定。",
+            SettingsKind::Sniffer => "嗅探对新建连接生效；已有连接不会重新嗅探。",
+        };
+        let line = format!("提示  {page_hint}");
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                truncate(&line, hint_area.width as usize),
+                Style::default().fg(MUTED),
+            ))),
+            hint_lines[1],
+        );
+    }
 }
 
 fn draw_daemon_panel(frame: &mut Frame, area: Rect, app: &App) {
@@ -2197,6 +2259,75 @@ fn truncate(text: &str, max_width: usize) -> String {
     out
 }
 
+/// Take a display-width window from `text`, starting at `start` cells.
+///
+/// Wide characters that straddle either edge are replaced by spaces so the
+/// result always occupies exactly `width` terminal cells. This keeps the
+/// marquee from tearing CJK characters in half.
+fn slice_display(text: &str, start: usize, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    let end = start.saturating_add(width);
+    let mut out = String::new();
+    let mut col = 0usize;
+    for ch in text.chars() {
+        let char_width = ch.width().unwrap_or(0);
+        if char_width == 0 {
+            if col >= start {
+                out.push(ch);
+            }
+            continue;
+        }
+        let next = col + char_width;
+        if next <= start {
+            col = next;
+            continue;
+        }
+        if col < start {
+            let visible = next.saturating_sub(start).min(width);
+            out.push_str(&" ".repeat(visible));
+            col = next;
+            continue;
+        }
+        if col >= end {
+            break;
+        }
+        if next > end {
+            out.push_str(&" ".repeat(end.saturating_sub(col)));
+            break;
+        }
+        out.push(ch);
+        col = next;
+    }
+    let used = display_width(&out);
+    if used < width {
+        out.push_str(&" ".repeat(width - used));
+    }
+    out
+}
+
+/// Scroll a description horizontally when it is wider than the available
+/// space. A short pause at the start lets the reader see the beginning before
+/// the text starts moving.
+fn marquee(text: &str, width: usize, elapsed_ticks: u64) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    if display_width(text) <= width {
+        return text.to_string();
+    }
+    let cycle = format!("{text}   ·   ");
+    let cycle_width = display_width(&cycle).max(1);
+    let pause = 10u64;
+    let offset = if elapsed_ticks < pause {
+        0
+    } else {
+        ((elapsed_ticks - pause) as usize) % cycle_width
+    };
+    slice_display(&format!("{cycle}{cycle}"), offset, width)
+}
+
 fn pad_display(text: &str, width: usize) -> String {
     let mut out = truncate(text, width);
     let actual = display_width(&out);
@@ -2579,6 +2710,41 @@ mod tests {
         app.scroll_groups(1);
         assert_eq!(app.group_scroll, 1);
         assert_eq!(app.group_state.selected(), selected);
+    }
+
+    #[test]
+    fn marquee_scrolls_without_splitting_wide_chars() {
+        assert_eq!(slice_display("中文abc", 0, 4), "中文");
+        assert_eq!(slice_display("中文abc", 1, 4), " 文a");
+        assert_eq!(slice_display("中文abc", 2, 4), "文ab");
+        assert_eq!(slice_display("abc", 0, 5), "abc  ");
+
+        assert_eq!(marquee("短说明", 10, 0), "短说明");
+        let first = marquee("这是一段很长的设置说明", 8, 10);
+        let later = marquee("这是一段很长的设置说明", 8, 20);
+        assert_ne!(first, later);
+        assert_eq!(display_width(&first), 8);
+        assert_eq!(display_width(&later), 8);
+    }
+
+    #[test]
+    fn narrow_settings_show_selected_hint_below_table() {
+        let mut app = App::for_test(PathBuf::from("config.example.yaml"));
+        app.tab = Tab::Kernel;
+        app.kernel_form.selected = 0;
+        app.toast = None;
+        let backend = ratatui::backend::TestBackend::new(64, 20);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(compact.contains("按规则分流"), "{text}");
     }
 
     #[test]

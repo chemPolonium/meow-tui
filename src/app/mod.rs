@@ -363,6 +363,12 @@ pub struct App {
     log_tail: Option<crate::core::log::LogTail>,
     last_log_poll: Instant,
     pub started_at: Instant,
+    /// Monotonic UI tick (one step per ~180 ms) used for marquee scrolling.
+    pub ui_tick: u64,
+    /// Which settings row the current marquee belongs to, and the tick when it
+    /// was selected, so a new row starts its description from the beginning.
+    pub hint_key: (u8, usize),
+    pub hint_epoch: u64,
 
     last_conn_fetch: Instant,
     last_config_fetch: Instant,
@@ -558,6 +564,9 @@ impl App {
             log_tail: None,
             last_log_poll: now - Duration::from_secs(10),
             started_at: now,
+            ui_tick: 0,
+            hint_key: (u8::MAX, 0),
+            hint_epoch: 0,
             last_conn_fetch: now - Duration::from_secs(10),
             last_config_fetch: now - Duration::from_secs(10),
             last_list_fetch: now - Duration::from_secs(10),
@@ -637,6 +646,7 @@ impl App {
     }
 
     fn on_tick(&mut self) {
+        self.ui_tick = self.ui_tick.wrapping_add(1);
         while let Ok(event) = self.core_rx.try_recv() {
             self.handle_core_event(event);
         }
