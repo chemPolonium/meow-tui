@@ -18,6 +18,10 @@ pub struct FormModal {
     pub action: FormAction,
     pub error: Option<String>,
     pub hint: String,
+    pub scroll: usize,
+    pub follow: bool,
+    /// Updated by the renderer so wheel scrolling knows the visible height.
+    pub view_height: usize,
 }
 
 impl FormModal {
@@ -36,6 +40,9 @@ impl FormModal {
             action,
             error: None,
             hint: hint.into(),
+            scroll: 0,
+            follow: true,
+            view_height: 0,
         }
     }
 
@@ -65,6 +72,7 @@ impl FormModal {
         } else {
             self.selected - 1
         };
+        self.follow = true;
     }
 
     pub fn down(&mut self) {
@@ -72,6 +80,13 @@ impl FormModal {
             return;
         }
         self.selected = (self.selected + 1) % self.fields.len();
+        self.follow = true;
+    }
+
+    pub fn scroll_by(&mut self, delta: isize) {
+        self.follow = false;
+        let max = self.fields.len().saturating_sub(self.view_height.max(1));
+        self.scroll = (self.scroll as isize + delta).clamp(0, max as isize) as usize;
     }
 
     pub fn begin_edit(&mut self) {
@@ -161,6 +176,9 @@ pub struct YamlEditorModal {
     pub col: usize,
     pub scroll: usize,
     pub hscroll: usize,
+    pub follow: bool,
+    /// Updated by the renderer so wheel scrolling knows the visible height.
+    pub view_height: usize,
     pub error: Option<String>,
     pub dirty: bool,
 }
@@ -179,6 +197,8 @@ impl YamlEditorModal {
             col: 0,
             scroll: 0,
             hscroll: 0,
+            follow: true,
+            view_height: 0,
             error: None,
             dirty: false,
         }
@@ -191,6 +211,7 @@ impl YamlEditorModal {
     fn mark_edit(&mut self) {
         self.dirty = true;
         self.error = None;
+        self.follow = true;
     }
 
     fn line_len(&self, row: usize) -> usize {
@@ -274,6 +295,7 @@ impl YamlEditorModal {
     }
 
     pub fn left(&mut self) {
+        self.follow = true;
         if self.col > 0 {
             self.col -= 1;
         } else if self.row > 0 {
@@ -283,6 +305,7 @@ impl YamlEditorModal {
     }
 
     pub fn right(&mut self) {
+        self.follow = true;
         if self.col < self.line_len(self.row) {
             self.col += 1;
         } else if self.row + 1 < self.lines.len() {
@@ -292,6 +315,7 @@ impl YamlEditorModal {
     }
 
     pub fn up(&mut self) {
+        self.follow = true;
         if self.row > 0 {
             self.row -= 1;
             self.clamp_col();
@@ -299,6 +323,7 @@ impl YamlEditorModal {
     }
 
     pub fn down(&mut self) {
+        self.follow = true;
         if self.row + 1 < self.lines.len() {
             self.row += 1;
             self.clamp_col();
@@ -306,21 +331,19 @@ impl YamlEditorModal {
     }
 
     pub fn home(&mut self) {
+        self.follow = true;
         self.col = 0;
     }
 
     pub fn end(&mut self) {
+        self.follow = true;
         self.col = self.line_len(self.row);
     }
 
-    pub fn page_up(&mut self, page: usize) {
-        self.row = self.row.saturating_sub(page);
-        self.clamp_col();
-    }
-
-    pub fn page_down(&mut self, page: usize) {
-        self.row = (self.row + page).min(self.lines.len().saturating_sub(1));
-        self.clamp_col();
+    pub fn scroll_by(&mut self, delta: isize) {
+        self.follow = false;
+        let max = self.lines.len().saturating_sub(self.view_height.max(1));
+        self.scroll = (self.scroll as isize + delta).clamp(0, max as isize) as usize;
     }
 }
 
@@ -423,5 +446,49 @@ mod tests {
         assert_eq!(editor.lines, vec!["a", "b", ""]);
         assert_eq!(editor.row, 2);
         assert_eq!(editor.text(), "a\nb\n");
+    }
+
+    #[test]
+    fn yaml_editor_wheel_scrolls_without_moving_cursor() {
+        let body = (0..50)
+            .map(|index| format!("line {index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut editor = YamlEditorModal::new("编辑", body);
+        editor.view_height = 10;
+        editor.scroll_by(3);
+        assert_eq!(editor.row, 0);
+        assert_eq!(editor.col, 0);
+        assert_eq!(editor.scroll, 3);
+        assert!(!editor.follow);
+
+        editor.down();
+        assert_eq!(editor.row, 1);
+        assert!(editor.follow);
+    }
+
+    #[test]
+    fn form_modal_wheel_scrolls_without_moving_selection() {
+        let fields = (0..10)
+            .map(|index| {
+                Field::new(
+                    &format!("field-{index}"),
+                    &format!("字段 {index}"),
+                    "",
+                    crate::form::FieldKind::Text,
+                    "",
+                )
+            })
+            .collect();
+        let mut form = FormModal::new("编辑", fields, FormAction::AddRule, "Ctrl+S");
+        form.view_height = 3;
+        form.scroll_by(2);
+        assert_eq!(form.selected, 0);
+        assert_eq!(form.scroll, 2);
+        assert!(!form.follow);
+
+        form.down();
+        assert_eq!(form.selected, 1);
+        assert!(form.follow);
     }
 }

@@ -1452,11 +1452,17 @@ fn draw_settings(frame: &mut Frame, area: Rect, app: &mut App, kind: SettingsKin
     };
 
     let visible = body.height.saturating_sub(3).max(1) as usize;
-    let start = if state.selected >= visible {
-        state.selected + 1 - visible
-    } else {
-        0
-    };
+    app.list_view_height = visible;
+    let max_scroll = state.fields.len().saturating_sub(visible);
+    if state.follow {
+        if state.selected >= state.scroll + visible {
+            state.scroll = state.selected + 1 - visible;
+        } else if state.selected < state.scroll {
+            state.scroll = state.selected;
+        }
+    }
+    state.scroll = state.scroll.min(max_scroll);
+    let start = state.scroll;
     let narrow = body.width.saturating_sub(2) < 95;
     let value_width = if narrow {
         body.width.saturating_sub(24) as usize
@@ -1502,11 +1508,15 @@ fn draw_settings(frame: &mut Frame, area: Rect, app: &mut App, kind: SettingsKin
         .header(header_row(headers))
         .block(panel(title));
 
-    frame.render_stateful_widget(
-        table,
-        body,
-        &mut table_state_from(state.selected.saturating_sub(start)),
-    );
+    let selected = state
+        .selected
+        .checked_sub(start)
+        .filter(|index| *index < visible);
+    let mut table_state = TableState::default();
+    if let Some(index) = selected {
+        table_state.select(Some(index));
+    }
+    frame.render_stateful_widget(table, body, &mut table_state);
 
     let hint_lines = Layout::default()
         .direction(Direction::Vertical)
@@ -1641,12 +1651,6 @@ fn draw_daemon_panel(frame: &mut Frame, area: Rect, app: &App) {
     );
 }
 
-fn table_state_from(selected: usize) -> TableState {
-    let mut state = TableState::default();
-    state.select(Some(selected));
-    state
-}
-
 fn display_value(field: &Field) -> String {
     match &field.kind {
         FieldKind::Bool => {
@@ -1679,7 +1683,10 @@ fn draw_logs(frame: &mut Frame, area: Rect, app: &mut App) {
     };
     let len = entries.len();
     let height = area.height.saturating_sub(2) as usize;
-    let scroll = app.log_scroll.min(len.saturating_sub(1));
+    app.list_view_height = height.max(1);
+    let max_scroll = len.saturating_sub(height.max(1));
+    let scroll = app.log_scroll.min(max_scroll);
+    app.log_scroll = scroll;
     let end = len.saturating_sub(scroll);
     let start = end.saturating_sub(height.max(1));
     let lines: Vec<Line<'static>> = entries[start..end]
@@ -1935,11 +1942,17 @@ fn draw_form_modal(frame: &mut Frame, area: Rect, form: &mut FormModal) {
     );
 
     let visible_height = layout[1].height.saturating_sub(2) as usize;
-    let start = if form.selected >= visible_height {
-        form.selected + 1 - visible_height
-    } else {
-        0
-    };
+    form.view_height = visible_height;
+    let max_scroll = form.fields.len().saturating_sub(visible_height);
+    if form.follow {
+        if form.selected >= form.scroll + visible_height {
+            form.scroll = form.selected + 1 - visible_height;
+        } else if form.selected < form.scroll {
+            form.scroll = form.selected;
+        }
+    }
+    form.scroll = form.scroll.min(max_scroll);
+    let start = form.scroll;
     let mut lines: Vec<Line> = Vec::new();
     for (index, field) in form.fields.iter().enumerate().skip(start) {
         if lines.len() >= visible_height {
@@ -2109,19 +2122,24 @@ fn draw_yaml_editor(frame: &mut Frame, area: Rect, editor: &mut YamlEditorModal)
     }
 
     let view_height = editor_area.height as usize;
-    if editor.row < editor.scroll {
-        editor.scroll = editor.row;
-    } else if editor.row >= editor.scroll + view_height {
-        editor.scroll = editor.row + 1 - view_height;
+    editor.view_height = view_height;
+    if editor.follow {
+        if editor.row < editor.scroll {
+            editor.scroll = editor.row;
+        } else if editor.row >= editor.scroll + view_height {
+            editor.scroll = editor.row + 1 - view_height;
+        }
     }
     editor.scroll = editor.scroll.min(line_count.saturating_sub(view_height));
 
     let cursor_byte = char_to_byte(&editor.lines[editor.row], editor.col);
     let cursor_col = display_width(&editor.lines[editor.row][..cursor_byte]);
-    if cursor_col < editor.hscroll {
-        editor.hscroll = cursor_col;
-    } else if cursor_col >= editor.hscroll + content_width {
-        editor.hscroll = cursor_col + 1 - content_width;
+    if editor.follow {
+        if cursor_col < editor.hscroll {
+            editor.hscroll = cursor_col;
+        } else if cursor_col >= editor.hscroll + content_width {
+            editor.hscroll = cursor_col + 1 - content_width;
+        }
     }
 
     let mut lines = Vec::with_capacity(view_height);
@@ -2761,18 +2779,19 @@ pub fn click_body(app: &mut App, column: u16, row: u16) {
 }
 
 fn select_settings_row(app: &mut App, body: Rect, row: u16, tab: Tab) {
+    let hint_height = if body.height >= 14 { 2 } else { 1 };
     let area = match tab {
         Tab::Kernel => Layout::default()
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Length(8),
                 Constraint::Min(4),
-                Constraint::Length(1),
+                Constraint::Length(hint_height),
             ])
             .split(body)[1],
         Tab::Dns | Tab::Sniffer => Layout::default()
             .direction(Direction::Vertical)
-            .constraints([Constraint::Min(4), Constraint::Length(1)])
+            .constraints([Constraint::Min(4), Constraint::Length(hint_height)])
             .split(body)[0],
         _ => return,
     };
@@ -2788,15 +2807,10 @@ fn select_settings_row(app: &mut App, body: Rect, row: u16, tab: Tab) {
         Tab::Sniffer => &mut app.sniffer_form,
         _ => return,
     };
-    let visible = area.height.saturating_sub(3).max(1) as usize;
-    let start = if form.selected >= visible {
-        form.selected + 1 - visible
-    } else {
-        0
-    };
-    let index = start + row.saturating_sub(area.y.saturating_add(2)) as usize;
+    let index = form.scroll + row.saturating_sub(area.y.saturating_add(2)) as usize;
     if index < form.fields.len() {
         form.selected = index;
+        form.follow = true;
     }
 }
 
@@ -3078,6 +3092,29 @@ mod tests {
         let text: String = clipped.iter().map(|span| span.content.as_ref()).collect();
         assert_eq!(text, " 文a");
         assert_eq!(display_width(&text), 4);
+    }
+
+    #[test]
+    fn log_wheel_scroll_is_clamped_to_content() {
+        let mut app = App::for_test(PathBuf::from("config.example.yaml"));
+        app.tab = Tab::Logs;
+        app.toast = None;
+        for index in 0..100 {
+            app.log_store.lock().unwrap().push_back(LogEntry {
+                time: "00:00:00".into(),
+                level: "INFO",
+                target: "test".into(),
+                message: format!("line {index}"),
+            });
+        }
+        app.log_scroll = 999;
+        let backend = ratatui::backend::TestBackend::new(100, 30);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert_eq!(
+            app.log_scroll,
+            100usize.saturating_sub(app.list_view_height)
+        );
     }
 
     #[test]

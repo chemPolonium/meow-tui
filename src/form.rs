@@ -67,6 +67,12 @@ impl Field {
 pub struct FormState {
     pub fields: Vec<Field>,
     pub selected: usize,
+    /// First visible field row. Mouse-wheel scrolling changes this without
+    /// moving the selection.
+    pub scroll: usize,
+    /// When true, the viewport follows the selected field after keyboard
+    /// navigation. Wheel scrolling sets it to false so the page stays put.
+    pub follow: bool,
 }
 
 impl FormState {
@@ -74,6 +80,8 @@ impl FormState {
         Self {
             fields,
             selected: 0,
+            scroll: 0,
+            follow: true,
         }
     }
 
@@ -86,6 +94,7 @@ impl FormState {
         } else {
             self.selected - 1
         };
+        self.follow = true;
     }
 
     pub fn down(&mut self) {
@@ -93,6 +102,13 @@ impl FormState {
             return;
         }
         self.selected = (self.selected + 1) % self.fields.len();
+        self.follow = true;
+    }
+
+    pub fn scroll_by(&mut self, delta: isize, view_height: usize) {
+        self.follow = false;
+        let max = self.fields.len().saturating_sub(view_height.max(1));
+        self.scroll = (self.scroll as isize + delta).clamp(0, max as isize) as usize;
     }
 
     pub fn value(&self, key: &str) -> Option<&str> {

@@ -1020,6 +1020,10 @@ impl App {
         let dns_selected = self.dns_form.selected;
         let sniffer_selected = self.sniffer_form.selected;
         let geodata_selected = self.geodata_form.selected;
+        let kernel_view = (self.kernel_form.scroll, self.kernel_form.follow);
+        let dns_view = (self.dns_form.scroll, self.dns_form.follow);
+        let sniffer_view = (self.sniffer_form.scroll, self.sniffer_form.follow);
+        let geodata_view = (self.geodata_form.scroll, self.geodata_form.follow);
         self.kernel_form = kernel_form(&yaml);
         self.dns_form = dns_form(&yaml);
         self.sniffer_form = sniffer_form(&yaml);
@@ -1028,6 +1032,14 @@ impl App {
         restore_selection(&mut self.dns_form, dns_selected);
         restore_selection(&mut self.sniffer_form, sniffer_selected);
         restore_selection(&mut self.geodata_form, geodata_selected);
+        self.kernel_form.scroll = kernel_view.0;
+        self.kernel_form.follow = kernel_view.1;
+        self.dns_form.scroll = dns_view.0;
+        self.dns_form.follow = dns_view.1;
+        self.sniffer_form.scroll = sniffer_view.0;
+        self.sniffer_form.follow = sniffer_view.1;
+        self.geodata_form.scroll = geodata_view.0;
+        self.geodata_form.follow = geodata_view.1;
         self.reload_subscription_meta();
     }
 
@@ -1675,6 +1687,8 @@ impl App {
             FormState {
                 fields: form.fields.clone(),
                 selected: form.selected,
+                scroll: form.scroll,
+                follow: form.follow,
             }
         };
         if let Err(error) = self.save_settings_state(&state, page) {
@@ -1863,11 +1877,7 @@ impl App {
                     if form.editing {
                         form.commit_edit();
                     }
-                    if direction < 0 {
-                        form.up();
-                    } else {
-                        form.down();
-                    }
+                    form.scroll_by(direction * 3);
                 }
                 Modal::Info(info) => {
                     if direction < 0 {
@@ -1877,11 +1887,7 @@ impl App {
                     }
                 }
                 Modal::YamlEditor(editor) => {
-                    if direction < 0 {
-                        editor.page_up(3);
-                    } else {
-                        editor.page_down(3);
-                    }
+                    editor.scroll_by(direction * 3);
                 }
                 _ => {}
             }
@@ -1919,25 +1925,16 @@ impl App {
                 scroll_table(&mut self.conn_state, len, direction * 3, height);
             }
             Tab::Kernel => {
-                if direction < 0 {
-                    self.kernel_form.up();
-                } else {
-                    self.kernel_form.down();
-                }
+                self.kernel_form
+                    .scroll_by(direction * 3, self.list_view_height);
             }
             Tab::Dns => {
-                if direction < 0 {
-                    self.dns_form.up();
-                } else {
-                    self.dns_form.down();
-                }
+                self.dns_form
+                    .scroll_by(direction * 3, self.list_view_height);
             }
             Tab::Sniffer => {
-                if direction < 0 {
-                    self.sniffer_form.up();
-                } else {
-                    self.sniffer_form.down();
-                }
+                self.sniffer_form
+                    .scroll_by(direction * 3, self.list_view_height);
             }
             Tab::Logs => {
                 if direction < 0 {
@@ -1998,12 +1995,24 @@ impl App {
     fn handle_subscriptions_key(&mut self, key: KeyEvent) {
         let len = self.filtered_subscriptions().len();
         match key.code {
-            KeyCode::Up => move_table(&mut self.sub_state, len, -1),
-            KeyCode::Down => move_table(&mut self.sub_state, len, 1),
-            KeyCode::PageUp => move_table(&mut self.sub_state, len, -10),
-            KeyCode::PageDown => move_table(&mut self.sub_state, len, 10),
-            KeyCode::Home => select_table(&mut self.sub_state, 0, len),
-            KeyCode::End => end_table(&mut self.sub_state, len),
+            KeyCode::Up => move_table_visible(&mut self.sub_state, len, -1, self.list_view_height),
+            KeyCode::Down => move_table_visible(&mut self.sub_state, len, 1, self.list_view_height),
+            KeyCode::PageUp => {
+                let page = self.list_view_height.max(1) as isize;
+                scroll_table(&mut self.sub_state, len, -page, self.list_view_height);
+            }
+            KeyCode::PageDown => {
+                let page = self.list_view_height.max(1) as isize;
+                scroll_table(&mut self.sub_state, len, page, self.list_view_height);
+            }
+            KeyCode::Home => {
+                select_table(&mut self.sub_state, 0, len);
+                ensure_table_visible(&mut self.sub_state, len, self.list_view_height);
+            }
+            KeyCode::End => {
+                end_table(&mut self.sub_state, len);
+                ensure_table_visible(&mut self.sub_state, len, self.list_view_height);
+            }
             KeyCode::Char('a') => self.modal = Some(Modal::Form(add_subscription_modal())),
             KeyCode::Char('f') => {
                 self.modal = Some(Modal::Form(filter_modal(
@@ -2016,6 +2025,7 @@ impl App {
                 self.sub_filter.clear();
                 let filtered = self.filtered_subscriptions().len();
                 clamp_table(&mut self.sub_state, filtered);
+                ensure_table_visible(&mut self.sub_state, filtered, self.list_view_height);
                 self.toast_info("已清除订阅过滤器");
             }
             KeyCode::Char('u') => self.refresh_all_subscriptions(),
@@ -2157,6 +2167,14 @@ impl App {
             KeyCode::Down => {
                 move_table(&mut self.group_state, len, 1);
                 self.ensure_group_selection_visible();
+            }
+            KeyCode::PageUp => {
+                let page = self.group_view_height.max(1) as isize;
+                self.scroll_groups(-page);
+            }
+            KeyCode::PageDown => {
+                let page = self.group_view_height.max(1) as isize;
+                self.scroll_groups(page);
             }
             KeyCode::Home => {
                 select_table(&mut self.group_state, 0, len);
@@ -2424,12 +2442,26 @@ impl App {
     fn handle_rules_key(&mut self, key: KeyEvent) {
         let len = self.filtered_rules().len();
         match key.code {
-            KeyCode::Up => move_table(&mut self.rule_state, len, -1),
-            KeyCode::Down => move_table(&mut self.rule_state, len, 1),
-            KeyCode::PageUp => move_table(&mut self.rule_state, len, -10),
-            KeyCode::PageDown => move_table(&mut self.rule_state, len, 10),
-            KeyCode::Home => select_table(&mut self.rule_state, 0, len),
-            KeyCode::End => end_table(&mut self.rule_state, len),
+            KeyCode::Up => move_table_visible(&mut self.rule_state, len, -1, self.list_view_height),
+            KeyCode::Down => {
+                move_table_visible(&mut self.rule_state, len, 1, self.list_view_height)
+            }
+            KeyCode::PageUp => {
+                let page = self.list_view_height.max(1) as isize;
+                scroll_table(&mut self.rule_state, len, -page, self.list_view_height);
+            }
+            KeyCode::PageDown => {
+                let page = self.list_view_height.max(1) as isize;
+                scroll_table(&mut self.rule_state, len, page, self.list_view_height);
+            }
+            KeyCode::Home => {
+                select_table(&mut self.rule_state, 0, len);
+                ensure_table_visible(&mut self.rule_state, len, self.list_view_height);
+            }
+            KeyCode::End => {
+                end_table(&mut self.rule_state, len);
+                ensure_table_visible(&mut self.rule_state, len, self.list_view_height);
+            }
             KeyCode::Char('f') => {
                 self.modal = Some(Modal::Form(filter_modal(
                     "过滤规则",
@@ -2441,6 +2473,7 @@ impl App {
                 self.rule_filter.clear();
                 let filtered = self.filtered_rules().len();
                 clamp_table(&mut self.rule_state, filtered);
+                ensure_table_visible(&mut self.rule_state, filtered, self.list_view_height);
                 self.toast_info("已清除规则过滤器");
             }
             KeyCode::Char('a') => self.modal = Some(Modal::Form(rule_modal(None, None))),
@@ -2508,6 +2541,7 @@ impl App {
     }
 
     fn handle_resources_key(&mut self, key: KeyEvent) {
+        let view_height = self.list_view_height;
         match key.code {
             KeyCode::Left | KeyCode::Char('h') => {
                 self.resource_section = (self.resource_section + 2) % 3;
@@ -2519,21 +2553,75 @@ impl App {
             KeyCode::Char('e') if self.resource_section == 0 => self.open_geodata_settings(),
             KeyCode::Char('u') if self.resource_section == 0 => self.update_geodata(),
             KeyCode::Up => match self.resource_section {
-                1 => move_table(
+                1 => move_table_visible(
                     &mut self.proxy_provider_state,
                     self.proxy_providers.len(),
                     -1,
+                    view_height,
                 ),
-                2 => move_table(&mut self.rule_provider_state, self.rule_providers.len(), -1),
+                2 => move_table_visible(
+                    &mut self.rule_provider_state,
+                    self.rule_providers.len(),
+                    -1,
+                    view_height,
+                ),
                 _ => {}
             },
             KeyCode::Down => match self.resource_section {
-                1 => move_table(
+                1 => move_table_visible(
                     &mut self.proxy_provider_state,
                     self.proxy_providers.len(),
                     1,
+                    view_height,
                 ),
-                2 => move_table(&mut self.rule_provider_state, self.rule_providers.len(), 1),
+                2 => move_table_visible(
+                    &mut self.rule_provider_state,
+                    self.rule_providers.len(),
+                    1,
+                    view_height,
+                ),
+                _ => {}
+            },
+            KeyCode::PageUp => match self.resource_section {
+                1 => {
+                    let page = view_height.max(1) as isize;
+                    scroll_table(
+                        &mut self.proxy_provider_state,
+                        self.proxy_providers.len(),
+                        -page,
+                        view_height,
+                    );
+                }
+                2 => {
+                    let page = view_height.max(1) as isize;
+                    scroll_table(
+                        &mut self.rule_provider_state,
+                        self.rule_providers.len(),
+                        -page,
+                        view_height,
+                    );
+                }
+                _ => {}
+            },
+            KeyCode::PageDown => match self.resource_section {
+                1 => {
+                    let page = view_height.max(1) as isize;
+                    scroll_table(
+                        &mut self.proxy_provider_state,
+                        self.proxy_providers.len(),
+                        page,
+                        view_height,
+                    );
+                }
+                2 => {
+                    let page = view_height.max(1) as isize;
+                    scroll_table(
+                        &mut self.rule_provider_state,
+                        self.rule_providers.len(),
+                        page,
+                        view_height,
+                    );
+                }
                 _ => {}
             },
             KeyCode::Enter if self.resource_section == 0 => self.update_geodata(),
@@ -2603,12 +2691,26 @@ impl App {
     fn handle_connections_key(&mut self, key: KeyEvent) {
         let len = self.filtered_connections().len();
         match key.code {
-            KeyCode::Up => move_table(&mut self.conn_state, len, -1),
-            KeyCode::Down => move_table(&mut self.conn_state, len, 1),
-            KeyCode::PageUp => move_table(&mut self.conn_state, len, -10),
-            KeyCode::PageDown => move_table(&mut self.conn_state, len, 10),
-            KeyCode::Home => select_table(&mut self.conn_state, 0, len),
-            KeyCode::End => end_table(&mut self.conn_state, len),
+            KeyCode::Up => move_table_visible(&mut self.conn_state, len, -1, self.list_view_height),
+            KeyCode::Down => {
+                move_table_visible(&mut self.conn_state, len, 1, self.list_view_height)
+            }
+            KeyCode::PageUp => {
+                let page = self.list_view_height.max(1) as isize;
+                scroll_table(&mut self.conn_state, len, -page, self.list_view_height);
+            }
+            KeyCode::PageDown => {
+                let page = self.list_view_height.max(1) as isize;
+                scroll_table(&mut self.conn_state, len, page, self.list_view_height);
+            }
+            KeyCode::Home => {
+                select_table(&mut self.conn_state, 0, len);
+                ensure_table_visible(&mut self.conn_state, len, self.list_view_height);
+            }
+            KeyCode::End => {
+                end_table(&mut self.conn_state, len);
+                ensure_table_visible(&mut self.conn_state, len, self.list_view_height);
+            }
             KeyCode::Char('d') => {
                 if let Some(connection) = self.selected_connection() {
                     self.modal = Some(Modal::Confirm(ConfirmModal {
@@ -2644,6 +2746,9 @@ impl App {
             }
             KeyCode::Char('c') => {
                 self.conn_filter.clear();
+                let filtered = self.filtered_connections().len();
+                clamp_table(&mut self.conn_state, filtered);
+                ensure_table_visible(&mut self.conn_state, filtered, self.list_view_height);
                 self.toast_info("已清除连接过滤器");
             }
             KeyCode::Char('s') => {
@@ -2722,6 +2827,16 @@ impl App {
         match key.code {
             KeyCode::Up => self.move_setting_selection(page, false),
             KeyCode::Down => self.move_setting_selection(page, true),
+            KeyCode::PageUp => {
+                let height = self.list_view_height.max(1);
+                self.settings_form_mut(page)
+                    .scroll_by(-(height as isize), height);
+            }
+            KeyCode::PageDown => {
+                let height = self.list_view_height.max(1);
+                self.settings_form_mut(page)
+                    .scroll_by(height as isize, height);
+            }
             KeyCode::Left => self.cycle_setting(page, false),
             KeyCode::Right => self.cycle_setting(page, true),
             KeyCode::Enter | KeyCode::Char('e') => self.start_setting_edit(page),
@@ -2739,6 +2854,12 @@ impl App {
         match key.code {
             KeyCode::Up => self.log_scroll = self.log_scroll.saturating_add(1),
             KeyCode::Down => self.log_scroll = self.log_scroll.saturating_sub(1),
+            KeyCode::PageUp => {
+                self.log_scroll = self.log_scroll.saturating_add(self.list_view_height.max(1));
+            }
+            KeyCode::PageDown => {
+                self.log_scroll = self.log_scroll.saturating_sub(self.list_view_height.max(1));
+            }
             KeyCode::Char('g') | KeyCode::Home => self.log_scroll = usize::MAX / 2,
             KeyCode::Char('G') | KeyCode::End => self.log_scroll = 0,
             KeyCode::Char('p') => {
@@ -2830,6 +2951,14 @@ impl App {
                     info.scroll = info.scroll.saturating_add(1);
                     true
                 }
+                KeyCode::PageUp => {
+                    info.scroll = info.scroll.saturating_sub(10);
+                    true
+                }
+                KeyCode::PageDown => {
+                    info.scroll = info.scroll.saturating_add(10);
+                    true
+                }
                 KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => false,
                 _ => true,
             },
@@ -2896,6 +3025,14 @@ impl App {
             KeyCode::Esc => return false,
             KeyCode::Up => form.up(),
             KeyCode::Down => form.down(),
+            KeyCode::PageUp => {
+                let page = form.view_height.max(1) as isize;
+                form.scroll_by(-page);
+            }
+            KeyCode::PageDown => {
+                let page = form.view_height.max(1) as isize;
+                form.scroll_by(page);
+            }
             KeyCode::Left => {
                 if let Some(field) = form.selected_field_mut() {
                     field.cycle(false);
@@ -3369,11 +3506,13 @@ impl App {
                 true
             }
             KeyCode::PageUp => {
-                editor.page_up(10);
+                let page = editor.view_height.max(1) as isize;
+                editor.scroll_by(-page);
                 true
             }
             KeyCode::PageDown => {
-                editor.page_down(10);
+                let page = editor.view_height.max(1) as isize;
+                editor.scroll_by(page);
                 true
             }
             KeyCode::Char(ch) if !ctrl && !alt => {
@@ -3388,6 +3527,8 @@ impl App {
         let state = FormState {
             fields: form.fields.clone(),
             selected: form.selected,
+            scroll: 0,
+            follow: true,
         };
         match self.save_settings_state(&state, page) {
             Ok(()) => false,
@@ -3804,6 +3945,13 @@ fn move_table(state: &mut TableState, len: usize, delta: isize) {
     state.select(Some(next));
 }
 
+/// Move the selection and scroll the viewport just enough to keep it visible.
+/// Wheel scrolling uses `scroll_table` instead and leaves the selection alone.
+fn move_table_visible(state: &mut TableState, len: usize, delta: isize, view_height: usize) {
+    move_table(state, len, delta);
+    ensure_table_visible(state, len, view_height);
+}
+
 fn restore_selection(form: &mut FormState, selected: usize) {
     if form.fields.is_empty() {
         form.selected = 0;
@@ -4061,7 +4209,8 @@ fn help_modal() -> InfoModal {
             "",
             "鼠标",
             "  点击顶部标签切换页面 · 点击列表行/设置字段行选中",
-            "  滚轮滚动列表视图（不移动选中项）· 代理组点击组头展开、点击节点切换",
+            "  滚轮/PageUp/PageDown 滚动视图（不移动选中项或光标）· 方向键移动选中项",
+            "  代理组点击组头展开、点击节点切换",
             "  Shift+拖动 可选择终端文本",
             "",
             "订阅",
@@ -4333,5 +4482,30 @@ mod tests {
         state.select(Some(0));
         ensure_table_visible(&mut state, 30, 6);
         assert_eq!(state.offset(), 0);
+    }
+
+    #[test]
+    fn wheel_scrolls_settings_without_moving_selection() {
+        let mut app = App::for_test(PathBuf::from("config.example.yaml"));
+        app.tab = Tab::Kernel;
+        app.list_view_height = 5;
+        app.kernel_form.selected = 0;
+        app.kernel_form.scroll = 0;
+        app.handle_scroll(1);
+        assert_eq!(app.kernel_form.selected, 0);
+        assert_eq!(app.kernel_form.scroll, 3);
+        assert!(!app.kernel_form.follow);
+        app.handle_scroll(-1);
+        assert_eq!(app.kernel_form.selected, 0);
+        assert_eq!(app.kernel_form.scroll, 0);
+    }
+
+    #[test]
+    fn keyboard_navigation_keeps_selection_visible() {
+        let mut state = TableState::default();
+        state.select(Some(0));
+        move_table_visible(&mut state, 100, 10, 5);
+        assert_eq!(state.selected(), Some(10));
+        assert_eq!(state.offset(), 6);
     }
 }
