@@ -2055,16 +2055,24 @@ fn draw_confirm_modal(frame: &mut Frame, area: Rect, confirm: &ConfirmModal) {
     );
 }
 
-fn draw_info_modal(frame: &mut Frame, area: Rect, info: &InfoModal) {
+fn draw_info_modal(frame: &mut Frame, area: Rect, info: &mut InfoModal) {
     let rect = centered(area, 78, 78);
+    let width = rect.width.saturating_sub(2).max(1);
+    let paragraph = Paragraph::new(info.body.clone())
+        .block(panel(info.title.clone()))
+        .wrap(Wrap { trim: false });
+    // `line_count` includes the block's top/bottom borders, so subtracting the
+    // full rect height yields the same max scroll as subtracting the content
+    // height from the content line count. Clamp here so Up/Down/wheel cannot
+    // scroll the help text past its end and leave the modal blank.
+    let lines = paragraph.line_count(width);
+    let max_scroll = lines.saturating_sub(rect.height as usize);
+    info.scroll = info
+        .scroll
+        .min(u16::try_from(max_scroll).unwrap_or(u16::MAX));
+
     frame.render_widget(Clear, rect);
-    frame.render_widget(
-        Paragraph::new(info.body.clone())
-            .block(panel(info.title.clone()))
-            .wrap(Wrap { trim: false })
-            .scroll((info.scroll, 0)),
-        rect,
-    );
+    frame.render_widget(paragraph.scroll((info.scroll, 0)), rect);
 }
 
 fn draw_empty(frame: &mut Frame, area: Rect, message: &str) {
@@ -2745,6 +2753,50 @@ mod tests {
             .collect();
         let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
         assert!(compact.contains("按规则分流"), "{text}");
+    }
+
+    #[test]
+    fn info_modal_scroll_is_clamped_to_content() {
+        let mut app = App::for_test(PathBuf::from("config.example.yaml"));
+        app.toast = None;
+        app.modal = Some(Modal::Info(InfoModal {
+            title: "帮助".into(),
+            body: "只有一行".into(),
+            scroll: 999,
+        }));
+        let backend = ratatui::backend::TestBackend::new(120, 40);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        match &app.modal {
+            Some(Modal::Info(info)) => assert_eq!(info.scroll, 0),
+            _ => panic!("expected info modal"),
+        }
+
+        let body = (0..100)
+            .map(|index| format!("line {index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        app.modal = Some(Modal::Info(InfoModal {
+            title: "帮助".into(),
+            body,
+            scroll: 999,
+        }));
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let max = match &app.modal {
+            Some(Modal::Info(info)) => {
+                assert!(info.scroll > 0 && info.scroll < 999);
+                info.scroll
+            }
+            _ => panic!("expected info modal"),
+        };
+        if let Some(Modal::Info(info)) = &mut app.modal {
+            info.scroll = max.saturating_add(3);
+        }
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        match &app.modal {
+            Some(Modal::Info(info)) => assert_eq!(info.scroll, max),
+            _ => panic!("expected info modal"),
+        }
     }
 
     #[test]
