@@ -20,7 +20,9 @@ use ratatui::widgets::{
 use ratatui::{Frame, Terminal};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::app::modal::{ConfirmModal, FormModal, InfoModal, Modal, YamlEditorModal};
+use crate::app::modal::{
+    ConfirmModal, FormModal, InfoModal, Modal, RuleFilesModal, YamlEditorModal,
+};
 use crate::app::{bytes_label, App, CoreState, GroupRow, Tab, Toast, ToastKind};
 use crate::core::log::LogEntry;
 use crate::form::{Field, FieldKind};
@@ -1754,7 +1756,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
             ("e", "编辑"),
             ("f", "过滤"),
             ("o", "覆写"),
-            ("O", "文件"),
+            ("O", "规则文件"),
             ("J/K", "排序"),
         ],
         Tab::Resources => {
@@ -1886,6 +1888,7 @@ fn draw_modal(frame: &mut Frame, area: Rect, modal: &mut Modal) {
         Modal::Confirm(confirm) => draw_confirm_modal(frame, area, confirm),
         Modal::Info(info) => draw_info_modal(frame, area, info),
         Modal::YamlEditor(editor) => draw_yaml_editor(frame, area, editor),
+        Modal::RuleFiles(manager) => draw_rule_files(frame, area, manager),
     }
 }
 
@@ -2092,6 +2095,184 @@ fn draw_info_modal(frame: &mut Frame, area: Rect, info: &mut InfoModal) {
 
     frame.render_widget(Clear, rect);
     frame.render_widget(paragraph.scroll((info.scroll, 0)), rect);
+}
+
+fn draw_rule_files(frame: &mut Frame, area: Rect, manager: &mut RuleFilesModal) {
+    let rect = centered(area, 90, 82);
+    frame.render_widget(Clear, rect);
+    let enabled = manager.files.iter().filter(|file| file.enabled).count();
+    let block = panel(format!(
+        "规则文件 · {} 个 · 已启用 {}",
+        manager.files.len(),
+        enabled
+    ));
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    if inner.height < 3 || inner.width < 16 {
+        return;
+    }
+
+    let footer_area = Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1);
+    let table_area = Rect::new(
+        inner.x,
+        inner.y,
+        inner.width,
+        inner.height.saturating_sub(1),
+    );
+    let visible = table_area.height.saturating_sub(1).max(1) as usize;
+    manager.view_height = visible;
+    let max_scroll = manager.files.len().saturating_sub(visible);
+    if manager.follow {
+        if manager.selected >= manager.scroll + visible {
+            manager.scroll = manager.selected + 1 - visible;
+        } else if manager.selected < manager.scroll {
+            manager.scroll = manager.selected;
+        }
+    }
+    manager.scroll = manager.scroll.min(max_scroll);
+
+    let tier = if table_area.width >= 90 {
+        2
+    } else if table_area.width >= 65 {
+        1
+    } else {
+        0
+    };
+    let rows: Vec<Row<'static>> = manager
+        .files
+        .iter()
+        .enumerate()
+        .skip(manager.scroll)
+        .take(visible)
+        .map(|(index, file)| {
+            let toggle = if file.enabled {
+                Span::styled("● 开", Style::default().fg(GREEN))
+            } else {
+                Span::styled("○ 关", Style::default().fg(MUTED))
+            };
+            let kind = rule_file_kind(&file.content);
+            let cells = match tier {
+                2 => vec![
+                    Cell::from(Line::from(toggle)),
+                    Cell::from(file.name.clone()),
+                    Cell::from(kind),
+                    Cell::from(file.rule_count().to_string()),
+                    Cell::from(format_ts(file.updated)),
+                ],
+                1 => vec![
+                    Cell::from(Line::from(toggle)),
+                    Cell::from(file.name.clone()),
+                    Cell::from(file.rule_count().to_string()),
+                    Cell::from(format_ts(file.updated)),
+                ],
+                _ => vec![
+                    Cell::from(Line::from(toggle)),
+                    Cell::from(file.name.clone()),
+                    Cell::from(file.rule_count().to_string()),
+                ],
+            };
+            let row = Row::new(cells);
+            if index == manager.selected {
+                row.style(selected_style())
+            } else {
+                row
+            }
+        })
+        .collect();
+
+    let (widths, headers): (Vec<Constraint>, &[&str]) = match tier {
+        2 => (
+            vec![
+                Constraint::Length(6),
+                Constraint::Percentage(38),
+                Constraint::Length(6),
+                Constraint::Length(8),
+                Constraint::Length(14),
+            ],
+            &["开关", "名称", "格式", "规则数", "更新时间"],
+        ),
+        1 => (
+            vec![
+                Constraint::Length(6),
+                Constraint::Percentage(52),
+                Constraint::Length(8),
+                Constraint::Length(14),
+            ],
+            &["开关", "名称", "规则数", "更新时间"],
+        ),
+        _ => (
+            vec![
+                Constraint::Length(6),
+                Constraint::Min(10),
+                Constraint::Length(8),
+            ],
+            &["开关", "名称", "规则数"],
+        ),
+    };
+
+    let scroll_area = Rect::new(
+        table_area.x + table_area.width.saturating_sub(1),
+        table_area.y,
+        1,
+        table_area.height,
+    );
+    let list_area = Rect::new(
+        table_area.x,
+        table_area.y,
+        table_area.width.saturating_sub(1),
+        table_area.height,
+    );
+    let table = base_table(rows, widths).header(header_row(headers));
+    frame.render_widget(table, list_area);
+    let mut scroll_state = ScrollbarState::new(manager.files.len())
+        .position(manager.scroll)
+        .viewport_content_length(visible);
+    frame.render_stateful_widget(
+        Scrollbar::new(ScrollbarOrientation::VerticalRight)
+            .style(Style::default().fg(BORDER))
+            .thumb_style(Style::default().fg(ACCENT)),
+        scroll_area,
+        &mut scroll_state,
+    );
+
+    let footer = if let Some(error) = &manager.error {
+        Line::from(Span::styled(
+            format!(
+                " {}",
+                truncate(error, footer_area.width.saturating_sub(2) as usize)
+            ),
+            Style::default().fg(RED),
+        ))
+    } else if manager.files.is_empty() {
+        Line::from(Span::styled(
+            " 还没有规则文件 · 按 a 新建",
+            Style::default().fg(MUTED),
+        ))
+    } else {
+        Line::from(Span::styled(
+            truncate(
+                " ↑↓ 选择 · 空格 开关 · a 新增 · e 编辑内容 · r 重命名 · d 删除 · J/K 排序 · Esc 关闭",
+                footer_area.width as usize,
+            ),
+            Style::default().fg(MUTED),
+        ))
+    };
+    frame.render_widget(Paragraph::new(footer), footer_area);
+}
+
+fn rule_file_kind(content: &str) -> &'static str {
+    content
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(|line| {
+            if line.starts_with("- ") || line.contains(':') {
+                "YAML"
+            } else {
+                "TEXT"
+            }
+        })
+        .unwrap_or("TEXT")
 }
 
 fn draw_yaml_editor(frame: &mut Frame, area: Rect, editor: &mut YamlEditorModal) {
@@ -3115,6 +3296,43 @@ mod tests {
             app.log_scroll,
             100usize.saturating_sub(app.list_view_height)
         );
+    }
+
+    #[test]
+    fn rule_files_manager_renders_names_and_toggles() {
+        let mut app = App::for_test(PathBuf::from("config.example.yaml"));
+        app.toast = None;
+        app.modal = Some(Modal::RuleFiles(RuleFilesModal::new(vec![
+            crate::rule_files::RuleFile {
+                id: "a".into(),
+                name: "网址直连".into(),
+                enabled: true,
+                content: "DOMAIN,a.com,DIRECT\n".into(),
+                updated: None,
+            },
+            crate::rule_files::RuleFile {
+                id: "b".into(),
+                name: "学术".into(),
+                enabled: false,
+                content: "# empty\n".into(),
+                updated: None,
+            },
+        ])));
+        let backend = ratatui::backend::TestBackend::new(100, 30);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        let compact: String = text.chars().filter(|ch| !ch.is_whitespace()).collect();
+        assert!(compact.contains("规则文件"), "{text}");
+        assert!(compact.contains("网址直连"), "{text}");
+        assert!(compact.contains("开关"), "{text}");
+        assert!(compact.contains("规则数"), "{text}");
     }
 
     #[test]

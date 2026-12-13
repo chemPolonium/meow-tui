@@ -4,6 +4,7 @@ mod core;
 mod daemon;
 mod form;
 mod geodata;
+mod rule_files;
 mod ui;
 
 use std::path::{Path, PathBuf};

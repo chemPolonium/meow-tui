@@ -1,4 +1,5 @@
 use crate::form::{Field, FormState};
+use crate::rule_files::RuleFile;
 
 #[derive(Clone, Debug)]
 pub enum Modal {
@@ -6,6 +7,7 @@ pub enum Modal {
     Confirm(ConfirmModal),
     Info(InfoModal),
     YamlEditor(YamlEditorModal),
+    RuleFiles(RuleFilesModal),
 }
 
 #[derive(Clone, Debug)]
@@ -129,7 +131,6 @@ pub enum FormAction {
     EditGroup(String),
     AddRule,
     EditRule(usize),
-    ReplaceRulesFromFile,
     SubscriptionTls(String),
     SaveGeoData,
     FilterSubscriptions,
@@ -137,6 +138,8 @@ pub enum FormAction {
     FilterRules,
     FilterConnections,
     FilterLogs,
+    AddRuleFile,
+    RenameRuleFile(String),
 }
 
 #[derive(Clone, Debug)]
@@ -155,6 +158,7 @@ pub enum ConfirmAction {
     CloseAllConnections,
     RestartKernel,
     Quit,
+    DeleteRuleFile(String),
 }
 
 #[derive(Clone, Debug)]
@@ -181,6 +185,7 @@ pub struct YamlEditorModal {
     pub view_height: usize,
     pub error: Option<String>,
     pub dirty: bool,
+    pub rule_file_id: Option<String>,
 }
 
 impl YamlEditorModal {
@@ -201,6 +206,7 @@ impl YamlEditorModal {
             view_height: 0,
             error: None,
             dirty: false,
+            rule_file_id: None,
         }
     }
 
@@ -352,6 +358,60 @@ fn char_to_byte(text: &str, char_index: usize) -> usize {
         .nth(char_index)
         .map(|(index, _)| index)
         .unwrap_or(text.len())
+}
+
+/// Full-screen manager for multiple named rule files.
+#[derive(Clone, Debug)]
+pub struct RuleFilesModal {
+    pub files: Vec<RuleFile>,
+    pub selected: usize,
+    pub scroll: usize,
+    pub follow: bool,
+    pub view_height: usize,
+    pub error: Option<String>,
+}
+
+impl RuleFilesModal {
+    pub fn new(files: Vec<RuleFile>) -> Self {
+        Self {
+            files,
+            selected: 0,
+            scroll: 0,
+            follow: true,
+            view_height: 0,
+            error: None,
+        }
+    }
+
+    pub fn up(&mut self) {
+        if self.files.is_empty() {
+            return;
+        }
+        self.selected = if self.selected == 0 {
+            self.files.len() - 1
+        } else {
+            self.selected - 1
+        };
+        self.follow = true;
+    }
+
+    pub fn down(&mut self) {
+        if self.files.is_empty() {
+            return;
+        }
+        self.selected = (self.selected + 1) % self.files.len();
+        self.follow = true;
+    }
+
+    pub fn scroll_by(&mut self, delta: isize) {
+        self.follow = false;
+        let max = self.files.len().saturating_sub(self.view_height.max(1));
+        self.scroll = (self.scroll as isize + delta).clamp(0, max as isize) as usize;
+    }
+
+    pub fn selected_file(&self) -> Option<&RuleFile> {
+        self.files.get(self.selected)
+    }
 }
 
 /// A tiny character-oriented single-line editor.

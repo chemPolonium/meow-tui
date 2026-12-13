@@ -30,10 +30,12 @@ use crate::form::{
     apply_dns, apply_geodata, apply_kernel, apply_sniffer, dns_form, geodata_form, kernel_form,
     sniffer_form, Field, FieldKind, FormState,
 };
+use crate::rule_files;
 use crate::ui;
 
 pub use modal::{
-    ConfirmAction, ConfirmModal, FormAction, FormModal, InfoModal, Modal, YamlEditorModal,
+    ConfirmAction, ConfirmModal, FormAction, FormModal, InfoModal, Modal, RuleFilesModal,
+    YamlEditorModal,
 };
 
 const DEFAULT_DELAY_URL: &str = "http://www.gstatic.com/generate_204";
@@ -1889,6 +1891,9 @@ impl App {
                 Modal::YamlEditor(editor) => {
                     editor.scroll_by(direction * 3);
                 }
+                Modal::RuleFiles(manager) => {
+                    manager.scroll_by(direction * 3);
+                }
                 _ => {}
             }
             return;
@@ -2478,7 +2483,7 @@ impl App {
             }
             KeyCode::Char('a') => self.modal = Some(Modal::Form(rule_modal(None, None))),
             KeyCode::Char('o') => self.open_override_editor(),
-            KeyCode::Char('O') => self.modal = Some(Modal::Form(rules_override_modal())),
+            KeyCode::Char('O') => self.open_rule_files(),
             KeyCode::Char('e') => {
                 let modal = self.selected_rule().map(|rule| {
                     let raw = self.raw_rule_line(rule);
@@ -2934,6 +2939,7 @@ impl App {
         let keep = match &mut modal {
             Modal::Form(form) => self.handle_form_key(form, key),
             Modal::YamlEditor(editor) => self.handle_yaml_editor_key(editor, key),
+            Modal::RuleFiles(manager) => self.handle_rule_files_key(manager, key),
             Modal::Confirm(confirm) => match key.code {
                 KeyCode::Char('y') | KeyCode::Enter => {
                     self.execute_confirm(&confirm.action);
@@ -3069,9 +3075,10 @@ impl App {
             FormAction::EditGroup(name) => self.submit_group(form, Some(name)),
             FormAction::AddRule => self.submit_rule(form, None),
             FormAction::EditRule(index) => self.submit_rule(form, Some(index)),
-            FormAction::ReplaceRulesFromFile => self.submit_rules_from_file(form),
             FormAction::SubscriptionTls(name) => self.submit_subscription_tls(form, &name),
             FormAction::SaveGeoData => self.submit_save(form, SettingsPage::GeoData),
+            FormAction::AddRuleFile => self.submit_add_rule_file(form),
+            FormAction::RenameRuleFile(id) => self.submit_rename_rule_file(form, &id),
             FormAction::FilterSubscriptions => {
                 self.sub_filter = form.value("filter");
                 let filtered = self.filtered_subscriptions().len();
@@ -3359,42 +3366,6 @@ impl App {
         false
     }
 
-    fn submit_rules_from_file(&mut self, form: &mut FormModal) -> bool {
-        let path = form.value("path").trim().to_string();
-        if path.is_empty() {
-            form.error = Some("请填写规则文件路径".into());
-            return true;
-        }
-        let content = match std::fs::read_to_string(&path) {
-            Ok(content) => content,
-            Err(e) => {
-                form.error = Some(format!("读取规则文件失败: {e}"));
-                return true;
-            }
-        };
-        let rules: Vec<String> = content
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty() && !line.starts_with('#'))
-            .map(ToString::to_string)
-            .collect();
-        if rules.is_empty() {
-            form.error = Some("规则文件中没有有效规则".into());
-            return true;
-        }
-        let count = rules.len();
-        if let Some(client) = self.client.clone() {
-            self.toast_info(format!("正在用 {count} 条规则覆写…"));
-            self.spawn_request(async move {
-                match client.replace_rules(rules).await {
-                    Ok(()) => Event::Success(format!("已用 {count} 条规则覆写")),
-                    Err(e) => Event::Error(format!("规则覆写失败: {e:#}")),
-                }
-            });
-        }
-        false
-    }
-
     fn open_override_editor(&mut self) {
         let text = std::fs::read_to_string(Self::override_draft_path())
             .unwrap_or_else(|_| override_template());
@@ -3402,6 +3373,238 @@ impl App {
             "编辑覆写配置",
             text,
         )));
+    }
+
+    fn open_rule_files(&mut self) {
+        self.modal = Some(Modal::RuleFiles(RuleFilesModal::new(rule_files::load())));
+    }
+
+    fn open_rule_file_editor(&mut self, id: &str) {
+        let files = rule_files::load();
+        let Some(file) = files.iter().find(|file| file.id == id) else {
+            self.toast_err("规则文件不存在");
+            return;
+        };
+        let mut editor = YamlEditorModal::new(
+            format!("编辑规则文件 · {}", file.name),
+            file.content.clone(),
+        );
+        editor.rule_file_id = Some(file.id.clone());
+        self.modal = Some(Modal::YamlEditor(editor));
+    }
+
+    fn apply_rule_files(&mut self) {
+        let files = rule_files::load();
+        let (rules, contributing) = rule_files::enabled_rules(&files);
+        if rules.is_empty() {
+            self.toast_err(if files.iter().any(|file| file.enabled) {
+                "启用的规则文件没有有效规则"
+            } else {
+                "没有启用的规则文件"
+            });
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            self.toast_err("内核未运行，无法应用规则文件");
+            return;
+        };
+        let count = rules.len();
+        self.toast_info(format!(
+            "正在应用 {contributing} 个规则文件（{count} 条规则）…"
+        ));
+        self.spawn_request(async move {
+            match client.replace_rules(rules).await {
+                Ok(()) => Event::Success(format!("规则文件已应用：{count} 条规则")),
+                Err(error) => Event::Error(format!("应用规则文件失败: {error:#}")),
+            }
+        });
+    }
+
+    fn save_rule_file_editor(&mut self, editor: &mut YamlEditorModal) -> bool {
+        let Some(id) = editor.rule_file_id.clone() else {
+            return self.apply_override_editor(editor);
+        };
+        let mut files = rule_files::load();
+        let Some(index) = files.iter().position(|file| file.id == id) else {
+            editor.error = Some("规则文件不存在".into());
+            return true;
+        };
+        files[index].content = editor.text();
+        if let Err(error) = rule_files::write_content(&files[index]) {
+            editor.error = Some(format!("{error:#}"));
+            return true;
+        }
+        let enabled = files[index].enabled;
+        self.open_rule_files();
+        if enabled && files.iter().any(|file| file.enabled) {
+            self.apply_rule_files();
+        }
+        false
+    }
+
+    fn toggle_rule_file(&mut self, manager: &mut RuleFilesModal) {
+        let Some(file) = manager.files.get_mut(manager.selected) else {
+            return;
+        };
+        file.enabled = !file.enabled;
+        if let Err(error) = rule_files::save_meta(&manager.files) {
+            manager.error = Some(format!("{error:#}"));
+            return;
+        }
+        manager.error = None;
+        if manager.files.iter().any(|file| file.enabled) {
+            self.apply_rule_files();
+        } else {
+            self.toast_info("没有启用的规则文件；当前规则保持不变");
+        }
+    }
+
+    fn move_rule_file(&mut self, manager: &mut RuleFilesModal, down: bool) {
+        let index = manager.selected;
+        let Some(target) = (if down {
+            index.checked_add(1)
+        } else {
+            index.checked_sub(1)
+        }) else {
+            return;
+        };
+        if target >= manager.files.len() || index >= manager.files.len() {
+            return;
+        }
+        manager.files.swap(index, target);
+        manager.selected = target;
+        manager.follow = true;
+        if let Err(error) = rule_files::save_meta(&manager.files) {
+            manager.error = Some(format!("{error:#}"));
+            return;
+        }
+        manager.error = None;
+        if manager.files.iter().any(|file| file.enabled) {
+            self.apply_rule_files();
+        }
+    }
+
+    fn handle_rule_files_key(&mut self, manager: &mut RuleFilesModal, key: KeyEvent) -> bool {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => false,
+            KeyCode::Up => {
+                manager.up();
+                true
+            }
+            KeyCode::Down => {
+                manager.down();
+                true
+            }
+            KeyCode::PageUp => {
+                let page = manager.view_height.max(1) as isize;
+                manager.scroll_by(-page);
+                true
+            }
+            KeyCode::PageDown => {
+                let page = manager.view_height.max(1) as isize;
+                manager.scroll_by(page);
+                true
+            }
+            KeyCode::Char(' ') => {
+                self.toggle_rule_file(manager);
+                true
+            }
+            KeyCode::Char('a') => {
+                self.modal = Some(Modal::Form(rule_file_name_modal(
+                    "新建规则文件",
+                    FormAction::AddRuleFile,
+                    "",
+                )));
+                false
+            }
+            KeyCode::Char('e') | KeyCode::Enter => {
+                if let Some(file) = manager.selected_file() {
+                    let id = file.id.clone();
+                    self.open_rule_file_editor(&id);
+                }
+                false
+            }
+            KeyCode::Char('r') => {
+                if let Some(file) = manager.selected_file() {
+                    self.modal = Some(Modal::Form(rule_file_name_modal(
+                        "重命名规则文件",
+                        FormAction::RenameRuleFile(file.id.clone()),
+                        &file.name.clone(),
+                    )));
+                }
+                false
+            }
+            KeyCode::Char('d') => {
+                if let Some(file) = manager.selected_file() {
+                    self.modal = Some(Modal::Confirm(ConfirmModal {
+                        title: "删除规则文件".into(),
+                        message: format!("确定删除规则文件「{}」？", file.name),
+                        action: ConfirmAction::DeleteRuleFile(file.id.clone()),
+                    }));
+                }
+                false
+            }
+            KeyCode::Char('J') => {
+                self.move_rule_file(manager, true);
+                true
+            }
+            KeyCode::Char('K') => {
+                self.move_rule_file(manager, false);
+                true
+            }
+            _ => true,
+        }
+    }
+
+    fn submit_add_rule_file(&mut self, form: &mut FormModal) -> bool {
+        let mut files = rule_files::load();
+        let name = match rule_files::validate_name(&files, &form.value("name"), None) {
+            Ok(name) => name,
+            Err(error) => {
+                form.error = Some(format!("{error:#}"));
+                return true;
+            }
+        };
+        let file = rule_files::RuleFile {
+            id: rule_files::new_id(&files),
+            name,
+            enabled: false,
+            content: String::new(),
+            updated: None,
+        };
+        if let Err(error) = rule_files::write_content(&file) {
+            form.error = Some(format!("{error:#}"));
+            return true;
+        }
+        files.push(file);
+        if let Err(error) = rule_files::save_meta(&files) {
+            form.error = Some(format!("{error:#}"));
+            return true;
+        }
+        self.open_rule_files();
+        false
+    }
+
+    fn submit_rename_rule_file(&mut self, form: &mut FormModal, id: &str) -> bool {
+        let mut files = rule_files::load();
+        let Some(index) = files.iter().position(|file| file.id == id) else {
+            form.error = Some("规则文件不存在".into());
+            return true;
+        };
+        let name = match rule_files::validate_name(&files, &form.value("name"), Some(id)) {
+            Ok(name) => name,
+            Err(error) => {
+                form.error = Some(format!("{error:#}"));
+                return true;
+            }
+        };
+        files[index].name = name;
+        if let Err(error) = rule_files::save_meta(&files) {
+            form.error = Some(format!("{error:#}"));
+            return true;
+        }
+        self.open_rule_files();
+        false
     }
 
     fn override_draft_path() -> PathBuf {
@@ -3461,6 +3664,9 @@ impl App {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         if ctrl && matches!(key.code, KeyCode::Char('s') | KeyCode::Char('S')) {
+            if editor.rule_file_id.is_some() {
+                return self.save_rule_file_editor(editor);
+            }
             return self.apply_override_editor(editor);
         }
         match key.code {
@@ -3625,6 +3831,22 @@ impl App {
                             Err(e) => Event::Error(format!("关闭连接失败: {e:#}")),
                         }
                     });
+                }
+            }
+            ConfirmAction::DeleteRuleFile(id) => {
+                let mut files = rule_files::load();
+                let Some(index) = files.iter().position(|file| file.id == *id) else {
+                    return;
+                };
+                let was_enabled = files[index].enabled;
+                files.remove(index);
+                rule_files::remove_content(id);
+                let _ = rule_files::save_meta(&files);
+                self.open_rule_files();
+                if was_enabled && files.iter().any(|file| file.enabled) {
+                    self.apply_rule_files();
+                } else if was_enabled {
+                    self.toast_info("规则文件已删除；当前规则保持不变");
                 }
             }
             ConfirmAction::RestartKernel => self.restart_kernel(),
@@ -4168,21 +4390,6 @@ fn rule_modal(rule: Option<&RuleRow>, raw: Option<String>) -> FormModal {
     )
 }
 
-fn rules_override_modal() -> FormModal {
-    FormModal::new(
-        "规则覆写（从文件）",
-        vec![Field::new(
-            "path",
-            "规则文件",
-            "",
-            FieldKind::Text,
-            "UTF-8 文本，每行一条规则；空行和 # 注释会被忽略",
-        )],
-        FormAction::ReplaceRulesFromFile,
-        "Ctrl+S 用文件内容替换当前全部规则",
-    )
-}
-
 fn override_template() -> String {
     [
         "# YAML 覆写：深度合并到当前配置",
@@ -4193,6 +4400,21 @@ fn override_template() -> String {
         "",
     ]
     .join("\n")
+}
+
+fn rule_file_name_modal(title: &str, action: FormAction, name: &str) -> FormModal {
+    FormModal::new(
+        title,
+        vec![Field::new(
+            "name",
+            "名称",
+            name,
+            FieldKind::Text,
+            "显示在规则文件列表中；具体内容按 e 编辑",
+        )],
+        action,
+        "Ctrl+S 保存",
+    )
 }
 
 fn help_modal() -> InfoModal {
@@ -4225,10 +4447,12 @@ fn help_modal() -> InfoModal {
             "  a 新增 · e 编辑 · d 删除代理组",
             "",
             "规则",
-            "  ↑↓ 选择 · a 新增 · e 编辑 · d 删除 · o 编辑 YAML 覆写 · O 从文件覆写 · J/K 下移/上移 · 空格 禁用",
+            "  ↑↓ 选择 · a 新增 · e 编辑 · d 删除 · o 编辑 YAML 覆写 · O 规则文件 · J/K 下移/上移 · 空格 禁用",
             "  f 过滤 · c 清除过滤",
             "  YAML 覆写：+rules: 前置插入 · rules+: 追加 · dns!: 强制替换整个对象",
             "  覆写会深度合并到当前配置；Ctrl+S 应用，Esc 取消",
+            "  规则文件：空格 开关 · e 编辑内容 · r 重命名 · J/K 排序",
+            "  启用的规则文件按顺序合并，并替换当前全部规则",
             "",
             "外部资源 / GeoData",
             "  ←→ 切换 GeoData / 代理提供者 / 规则提供者 · g 直达 GeoData · ↑↓ 选择 · Enter 刷新",
