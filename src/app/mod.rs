@@ -740,6 +740,28 @@ impl App {
         self.daemon_attached = false;
         self.daemon_state = None;
         self.daemon_switching = false;
+        if !crate::daemon::listeners_ready(&info.listeners) {
+            let details = info
+                .listeners
+                .iter()
+                .filter(|listener| !listener.bound)
+                .map(|listener| format!("{} {}:{}", listener.name, listener.listen, listener.port))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let message = if details.is_empty() {
+                "没有可用监听器".to_string()
+            } else {
+                format!("监听端口启动失败（可能被其他代理占用）: {details}")
+            };
+            self.core = CoreState::Failed(message.clone());
+            self.client = None;
+            self.restarting = false;
+            self.toast_err(message);
+            if let Some(mut kernel) = self.kernel.take() {
+                let _ = tokio::task::spawn_blocking(move || kernel.stop());
+            }
+            return;
+        }
         let client = MeowClient::new(info.api_base.clone(), info.secret.clone()).ok();
         self.client = client;
         self.core = CoreState::Running {
@@ -4685,6 +4707,24 @@ mod tests {
         app.handle_scroll(-1);
         assert_eq!(app.kernel_form.selected, 0);
         assert_eq!(app.kernel_form.scroll, 0);
+    }
+
+    #[test]
+    fn unbound_kernel_listeners_are_reported_as_failure() {
+        let mut app = App::for_test(PathBuf::from("config.example.yaml"));
+        app.on_kernel_started(KernelInfo {
+            api_base: "http://127.0.0.1:12345".into(),
+            secret: None,
+            listeners: vec![ListenerInfo {
+                name: "mixed".into(),
+                kind: "mixed".into(),
+                listen: "127.0.0.1".into(),
+                port: 7890,
+                bound: false,
+            }],
+        });
+        assert!(matches!(app.core, CoreState::Failed(_)));
+        assert!(app.client.is_none());
     }
 
     #[test]

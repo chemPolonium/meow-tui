@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, watch};
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use crate::core::{self, CoreEvent, ListenerInfo};
 
@@ -119,12 +119,18 @@ fn ping_control_once(addr: &str) -> bool {
 /// Return the running daemon, removing a stale state file.
 pub fn running_state() -> Option<DaemonState> {
     let state = read_state()?;
-    if ping_control(&state.control_addr) {
-        Some(state)
-    } else {
+    if !ping_control(&state.control_addr) {
         remove_state();
-        None
+        return None;
     }
+    if !state.listeners.iter().any(|listener| listener.bound) {
+        // A daemon that failed to bind every proxy listener is an API-only
+        // ghost; do not let a TUI attach to it instead of a working kernel.
+        let _ = stop_impl();
+        remove_state();
+        return None;
+    }
+    Some(state)
 }
 
 fn generate_token() -> String {
@@ -189,6 +195,23 @@ async fn run_async(
     let (events_tx, events_rx) = std::sync::mpsc::channel();
     let mut kernel = core::spawn_kernel(config_path.clone(), log_tx, events_tx);
     let info = wait_started(&events_rx).await?;
+    if !listeners_ready(&info.listeners) {
+        let details = info
+            .listeners
+            .iter()
+            .filter(|listener| !listener.bound)
+            .map(|listener| format!("{} {}:{}", listener.name, listener.listen, listener.port))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let detail_text = if details.is_empty() {
+            "没有可用监听器".to_string()
+        } else {
+            details
+        };
+        error!("后台内核监听端口启动失败: {detail_text}");
+        let _ = tokio::task::spawn_blocking(move || kernel.stop()).await;
+        bail!("监听端口启动失败（可能被其他代理占用）: {detail_text}");
+    }
 
     let listener = TcpListener::bind(("127.0.0.1", 0))
         .await
@@ -229,6 +252,14 @@ async fn run_async(
     remove_state();
     let _ = tokio::task::spawn_blocking(move || kernel.stop()).await;
     Ok(())
+}
+
+pub(crate) fn listeners_ready(listeners: &[core::ListenerInfo]) -> bool {
+    let any_bound = listeners.iter().any(|listener| listener.bound);
+    let mixed_unbound = listeners
+        .iter()
+        .any(|listener| listener.kind == "mixed" && !listener.bound);
+    any_bound && !mixed_unbound
 }
 
 async fn wait_started(events: &std::sync::mpsc::Receiver<CoreEvent>) -> Result<core::KernelInfo> {
@@ -404,7 +435,7 @@ fn absolute(path: &Path) -> Result<PathBuf> {
     }
 }
 
-fn spawn_daemon(config_path: &Path, home: Option<&Path>) -> Result<()> {
+fn spawn_daemon(config_path: &Path, home: Option<&Path>) -> Result<std::process::Child> {
     let exe = std::env::current_exe().context("定位 meow-tui 可执行文件失败")?;
     let config = absolute(config_path)?;
     let mut command = Command::new(exe);
@@ -434,8 +465,8 @@ fn spawn_daemon(config_path: &Path, home: Option<&Path>) -> Result<()> {
         }
     }
 
-    command.spawn().context("启动后台内核进程失败")?;
-    Ok(())
+    let child = command.spawn().context("启动后台内核进程失败")?;
+    Ok(child)
 }
 
 pub fn start_wait(config_path: &Path, home: Option<&Path>) -> Result<DaemonState> {
@@ -444,11 +475,17 @@ pub fn start_wait(config_path: &Path, home: Option<&Path>) -> Result<DaemonState
     }
     // Clear a stale state file before the child writes a fresh one.
     remove_state();
-    spawn_daemon(config_path, home)?;
+    let mut child = spawn_daemon(config_path, home)?;
     let deadline = Instant::now() + START_WAIT;
     while Instant::now() < deadline {
         if let Some(state) = running_state() {
             return Ok(state);
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            bail!(
+                "后台内核启动失败（退出码 {status}）；请查看日志 {}",
+                crate::app_dir().join("logs").display()
+            );
         }
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -481,7 +518,8 @@ pub fn launch(config_path: &Path, home: Option<&Path>) -> Result<()> {
         return Ok(());
     }
     remove_state();
-    spawn_daemon(config_path, home)
+    let _child = spawn_daemon(config_path, home)?;
+    Ok(())
 }
 
 fn stop_impl() -> Result<bool> {
@@ -825,5 +863,31 @@ mod tests {
         )
         .unwrap();
         assert!(with_home.ends_with(r#"--dir "C:\data""#));
+    }
+
+    fn listener(kind: &str, bound: bool) -> core::ListenerInfo {
+        core::ListenerInfo {
+            name: kind.into(),
+            kind: kind.into(),
+            listen: "127.0.0.1".into(),
+            port: 7890,
+            bound,
+        }
+    }
+
+    #[test]
+    fn daemon_health_requires_bound_listeners() {
+        assert!(!listeners_ready(&[]));
+        assert!(!listeners_ready(&[listener("mixed", false)]));
+        assert!(listeners_ready(&[listener("mixed", true)]));
+        assert!(listeners_ready(&[listener("http", true)]));
+        assert!(!listeners_ready(&[
+            listener("mixed", false),
+            listener("http", true)
+        ]));
+        assert!(listeners_ready(&[
+            listener("mixed", true),
+            listener("http", false)
+        ]));
     }
 }
