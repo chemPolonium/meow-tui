@@ -2497,7 +2497,7 @@ checksum = "e1d839f5e9e1d959fa8717e6f9b547633ee00ede21cf78363a145ac317deb671"
 
 [[package]]
 name = "meow-tui"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

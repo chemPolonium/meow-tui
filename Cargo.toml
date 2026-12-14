@@ -1,6 +1,6 @@
 [package]
 name = "meow-tui"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 rust-version = "1.91"
 description = "A ratatui TUI client with the meow-rs proxy kernel embedded as a library"
