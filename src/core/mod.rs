@@ -16,7 +16,7 @@ use meow_config::proxy_provider::ProxyProvider;
 use meow_config::raw::RawConfig;
 use meow_config::rule_provider::RuleProvider;
 use meow_config::{
-    build_config, load_raw_config, resource_cache_dir_for_config_path, ListenerSpec,
+    build_config, load_raw_config_with_hash, resource_cache_dir_for_config_path, ListenerSpec,
 };
 use meow_dns::DnsServer;
 use meow_listener::{MixedListener, SnifferRuntime};
@@ -163,9 +163,13 @@ async fn start_kernel(
     // Read the raw document first so process-wide options (routing mark,
     // interface, UA, concurrent dialing, keepalive) are installed before the
     // build's first socket is opened — the same ordering meow's own binary uses.
-    let raw = load_raw_config(&config_str)
+    let (raw, disk_hash) = load_raw_config_with_hash(&config_str)
         .await
         .with_context(|| format!("读取配置失败: {}", config_path.display()))?;
+    let disk_baseline = Arc::new(meow_config::DiskConfigBaseline::from_loaded(
+        raw.clone(),
+        disk_hash,
+    ));
 
     meow_common::set_routing_mark(raw.routing_mark);
     meow_common::set_global_interface_name(raw.interface_name.as_deref());
@@ -403,6 +407,7 @@ async fn start_kernel(
         config.api.cors.clone(),
         Some(config_str.clone()),
         Arc::clone(&raw_config),
+        disk_baseline,
         log_tx,
         Arc::clone(&proxy_providers),
         Arc::clone(&rule_providers),
@@ -410,9 +415,11 @@ async fn start_kernel(
         Arc::clone(&proxy_provider_refresh),
         named_listeners.clone(),
         config.api.external_ui.as_deref(),
+        config.api.external_ui_name.as_deref(),
         Arc::clone(&dns_server_handle),
         config.provider_dialer_registry.clone(),
         None,
+        config.listeners.lan_acl_slot.clone(),
     );
     tokio::spawn(async move {
         if let Err(e) = api_server.run_on(api_listener).await {

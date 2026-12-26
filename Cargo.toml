@@ -1,6 +1,6 @@
 [package]
 name = "meow-tui"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2021"
 rust-version = "1.91"
 description = "A ratatui TUI client with the meow-rs proxy kernel embedded as a library"
@@ -47,19 +47,19 @@ crossterm = { version = "0.29", features = ["event-stream"] }
 dashmap = "6"
 dirs = "6"
 futures = "0.3"
-meow-api = { version = "=0.31.1", default-features = false }
-meow-common = "=0.31.1"
-meow-config = { version = "=0.31.1", default-features = false }
-meow-dns = { version = "=0.31.1", default-features = false, features = [
+meow-api = { version = "=0.33.3", default-features = false }
+meow-common = "=0.33.3"
+meow-config = { version = "=0.33.3", default-features = false }
+meow-dns = { version = "=0.33.3", default-features = false, features = [
     "dns-server",
     "encrypted",
     "doh-h2",
 ] }
-meow-listener = { version = "=0.31.1", default-features = false, features = [
+meow-listener = { version = "=0.33.3", default-features = false, features = [
     "listener-mixed",
 ] }
-meow-proxy = { version = "=0.31.1", default-features = false }
-meow-tunnel = "=0.31.1"
+meow-proxy = { version = "=0.33.3", default-features = false }
+meow-tunnel = "=0.33.3"
 parking_lot = "0.12"
 percent-encoding = "2"
 ratatui = { version = "0.30", features = ["unstable-rendered-line-info"] }
