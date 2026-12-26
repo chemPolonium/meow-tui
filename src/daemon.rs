@@ -33,6 +33,10 @@ pub struct DaemonState {
     pub control_addr: String,
     pub control_token: String,
     pub config: String,
+    /// Explicit `--dir` home passed when the daemon was launched, so a
+    /// restart preserves custom data/geodata locations.
+    #[serde(default)]
+    pub home: Option<String>,
     pub started_at: i64,
     pub listeners: Vec<ListenerInfo>,
 }
@@ -178,18 +182,19 @@ fn init_logging() -> Result<(
 
 /// Run the headless kernel in the foreground (used by the OS service /
 /// scheduled task and by `meow-tui daemon`).
-pub fn run(config_path: PathBuf) -> Result<()> {
+pub fn run(config_path: PathBuf, home: Option<PathBuf>) -> Result<()> {
     let (_log_guard, log_tx) = init_logging()?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_name("meow-tui-daemon")
         .build()
         .context("创建后台内核运行时失败")?;
-    runtime.block_on(run_async(config_path, log_tx))
+    runtime.block_on(run_async(config_path, home, log_tx))
 }
 
 async fn run_async(
     config_path: PathBuf,
+    home: Option<PathBuf>,
     log_tx: broadcast::Sender<meow_api::log_stream::LogMessage>,
 ) -> Result<()> {
     let (events_tx, events_rx) = std::sync::mpsc::channel();
@@ -218,6 +223,9 @@ async fn run_async(
         .context("绑定后台控制端口失败")?;
     let control_addr = listener.local_addr()?.to_string();
     let (stop_tx, stop_rx) = watch::channel(false);
+    let home = home
+        .map(|path| absolute(&path).unwrap_or(path))
+        .map(|path| path.to_string_lossy().to_string());
     let state = DaemonState {
         pid: std::process::id(),
         api_base: info.api_base.clone(),
@@ -225,6 +233,7 @@ async fn run_async(
         control_addr: control_addr.clone(),
         control_token: generate_token(),
         config: config_path.to_string_lossy().to_string(),
+        home,
         started_at: now_secs(),
         listeners: info.listeners.clone(),
     };
@@ -249,8 +258,11 @@ async fn run_async(
         }
     }
 
-    remove_state();
+    // Stop the kernel (release all proxy/API ports) before clearing the
+    // state file. `stop` waits for the control port to close, so a
+    // subsequent `start`/`restart` cannot race the old listeners.
     let _ = tokio::task::spawn_blocking(move || kernel.stop()).await;
+    remove_state();
     Ok(())
 }
 
@@ -564,6 +576,40 @@ pub fn stop() -> Result<()> {
     } else {
         println!("meow-tui 后台内核未运行");
     }
+    Ok(())
+}
+
+/// Stop the running daemon (if any) and start it again.
+///
+/// When a daemon is already running its recorded config/home are reused so
+/// `meow-tui restart` works without repeating the original `--config`/`--dir`
+/// arguments. If nothing is running, this behaves like `start`.
+pub fn restart(config_path: &Path, home: Option<&Path>) -> Result<()> {
+    let previous = running_state();
+    let was_running = previous.is_some();
+    let target_config = previous
+        .as_ref()
+        .map(|state| PathBuf::from(&state.config))
+        .unwrap_or_else(|| config_path.to_path_buf());
+    let target_home = previous
+        .as_ref()
+        .and_then(|state| state.home.as_deref().map(PathBuf::from))
+        .or_else(|| home.map(Path::to_path_buf));
+    if was_running {
+        stop_impl()?;
+    }
+    let state = start_wait(&target_config, target_home.as_deref())?;
+    println!(
+        "meow-tui 后台内核{}: {} (pid {})",
+        if was_running {
+            "已重启"
+        } else {
+            "已启动"
+        },
+        state.api_base,
+        state.pid
+    );
+    println!("日志: {}", crate::app_dir().join("logs").display());
     Ok(())
 }
 

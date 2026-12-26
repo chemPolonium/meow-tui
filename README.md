@@ -61,7 +61,7 @@ meow-tui geo status   # 查看状态
 meow-tui geo update   # 立即更新三个数据库
 ```
 
-- 更新完成后需要重启内核（`R`，或后台模式 `meow-tui stop/start`）才会重新加载数据库。
+- 更新完成后需要重启内核（`R`，或后台模式 `meow-tui restart`）才会重新加载数据库。
 - 下载是直接 HTTPS；如果 GitHub CDN 不可达，会保留旧文件并记录失败。
 - 自动更新计划是内核启动时的快照；修改 `geodata.auto-update*` 后需要重启内核。
 - meow-rs 使用 `Country.mmdb`，不读取 mihomo 的 `geoip.dat`，也没有 `db/dat` 数据模式切换；不要混淆。
@@ -77,7 +77,7 @@ meow-tui geo update   # 立即更新三个数据库
 5. 启动 `meow_dns::DnsServer`、`meow_listener::MixedListener`（HTTP/SOCKS5 混合入站）；
 6. 启动 `meow_api::ApiServer`，TUI 通过它完成订阅、代理组、规则、资源、连接等运行时操作。
 
-内核运行在独立的 OS 线程与独立 tokio runtime 中。按 `R` 会先关闭旧内核（释放端口、连接、DNS），再重新加载配置并启动新内核，因此端口修改可以真正生效。
+内核运行在独立的 OS 线程与独立 tokio runtime 中。按 `R` 会先关闭旧内核（释放端口、连接、DNS），再重新加载配置并启动新内核，因此端口修改可以真正生效。连接后台内核时按 `R` 同样可用：会停止并重新启动后台守护进程，然后重新连接，后台运行状态保持不变。
 
 ## 构建
 
@@ -153,6 +153,9 @@ Linux/macOS 使用系统配置目录（`$XDG_CONFIG_HOME/meow-tui` / `~/Library/
 # 启动后台内核（已运行则只打印状态）
 meow-tui start
 
+# 重启后台内核（未运行则启动；复用正在运行守护进程的配置和 --dir）
+meow-tui restart
+
 # 查看后台状态
 meow-tui status
 
@@ -175,13 +178,14 @@ meow-tui daemon
 - **Linux**：安装 `~/.config/systemd/user/meow-tui.service`，`Restart=on-failure`。
 - **macOS**：安装 `~/Library/LaunchAgents/com.meow-tui.daemon.plist`，仅异常退出时重启。
 
-后台状态保存在 `<APPDATA>/meow-tui/daemon.json`，日志在 `<APPDATA>/meow-tui/logs/meow-tui.log.YYYY-MM-DD`。重新打开 TUI 连接后台内核时，会回放最近的日志文件并继续实时跟随新增日志。如果已经有后台内核，TUI 标题栏会显示“后台运行”，此时 `R` 不会重启内核，请使用 `meow-tui stop` / `meow-tui start`，或在 TUI 内核页按 `x`。
+后台状态保存在 `<APPDATA>/meow-tui/daemon.json`，日志在 `<APPDATA>/meow-tui/logs/meow-tui.log.YYYY-MM-DD`。重新打开 TUI 连接后台内核时，会回放最近的日志文件并继续实时跟随新增日志。如果已经有后台内核，TUI 标题栏会显示“后台运行”；此时按 `R` 会确认后重启后台守护进程并自动重新连接（也可在终端执行 `meow-tui restart`）。如果重启失败且旧进程已停止，会自动回退到内嵌模式；如果停止旧进程失败且旧进程仍健康，则继续连接原后台内核。
 
 ### 在 TUI 内操作
 
 打开 **内核** 页，顶部有一块“后台内核”面板：
 
 - `b`：停止当前内嵌内核，启动后台内核并立即接管（之后退出 TUI 代理仍在运行）。
+- `R`：重启内核；后台模式下会重启后台守护进程并重新连接，不会切回内嵌。
 - `x`：停止后台内核，并自动切回内嵌模式（退出 TUI 时内核会停止）。
 - `a`：启用 / 移除登录自启动（Linux 为 systemd 用户服务，macOS 为 launchd 用户代理）。
 
@@ -197,7 +201,7 @@ meow-tui daemon
 | `1`-`9` / `0` | 直接跳转页面 |
 | `↑` `↓` | 选择条目/字段 |
 | `r` | 刷新当前页面 |
-| `R` | 重启内嵌 meow-rs 内核（后台模式请按内核页 `x` 切回） |
+| `R` | 重启 meow-rs 内核（后台模式会重启后台守护进程并保持后台运行） |
 | `b` / `x` / `a` | 内核页：切到后台 / 停止后台 / 登录自启动 |
 | `?` | 帮助 |
 | `q` / `Ctrl+C` | 退出 |

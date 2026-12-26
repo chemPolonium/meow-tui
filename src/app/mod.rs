@@ -283,8 +283,22 @@ pub enum Event {
     Error(String),
     KernelReady(u64, Kernel),
     DaemonStarted(Result<crate::daemon::DaemonState, String>),
+    DaemonStartedForRestart(DaemonRestartOutcome),
     DaemonStopped(Result<(), String>),
     AutostartChanged(Result<bool, String>),
+}
+
+/// Result of stopping and restarting the attached background daemon.
+pub enum DaemonRestartOutcome {
+    Restarted(crate::daemon::DaemonState),
+    /// The old daemon stopped, but starting the replacement failed.
+    StartFailed(String),
+    /// Stopping the old daemon failed; `still_running` is the old daemon if
+    /// it is still healthy enough to keep using.
+    StopFailed {
+        error: String,
+        still_running: Option<crate::daemon::DaemonState>,
+    },
 }
 
 pub struct App {
@@ -421,6 +435,9 @@ impl App {
                 core,
             );
             app.daemon_attached = true;
+            if let Some(home) = state.home.as_ref() {
+                app.home_dir = Some(PathBuf::from(home));
+            }
             app.daemon_state = Some(state.clone());
             app.client = MeowClient::new(state.api_base.clone(), state.secret.clone()).ok();
             app.autostart = crate::daemon::autostart_installed();
@@ -675,13 +692,15 @@ impl App {
     /// file.
     fn load_daemon_logs(&mut self) {
         let entries = crate::core::log::recent_daemon_entries(LOG_CAPACITY);
-        if !entries.is_empty() {
-            if let Ok(mut store) = self.log_store.lock() {
-                for entry in entries {
-                    store.push_back(entry);
-                    while store.len() > LOG_CAPACITY {
-                        store.pop_front();
-                    }
+        if let Ok(mut store) = self.log_store.lock() {
+            // When switching from the embedded kernel or restarting the
+            // daemon, replace the in-memory view with the daemon's latest
+            // file-backed entries instead of appending a duplicated history.
+            store.clear();
+            for entry in entries {
+                store.push_back(entry);
+                while store.len() > LOG_CAPACITY {
+                    store.pop_front();
                 }
             }
         }
@@ -984,6 +1003,70 @@ impl App {
                 self.restart_kernel();
                 self.toast_err(format!("后台内核启动失败，已切回内嵌模式: {error}"));
             }
+            Event::DaemonStartedForRestart(outcome) => match outcome {
+                DaemonRestartOutcome::Restarted(state) => {
+                    self.reset_traffic();
+                    self.daemon_busy = false;
+                    self.daemon_switching = false;
+                    self.restarting = false;
+                    self.daemon_attached = true;
+                    self.daemon_state = Some(state.clone());
+                    self.client =
+                        MeowClient::new(state.api_base.clone(), state.secret.clone()).ok();
+                    self.core = CoreState::Running {
+                        api_base: state.api_base.clone(),
+                        secret: state.secret.clone(),
+                        listeners: state.listeners.clone(),
+                    };
+                    self.started_at = instant_from_epoch(state.started_at);
+                    self.load_daemon_logs();
+                    self.toast_ok(format!("后台内核已重启 · {}", state.api_base));
+                    self.reload_forms();
+                    self.refresh_all();
+                }
+                DaemonRestartOutcome::StartFailed(error) => {
+                    self.daemon_busy = false;
+                    self.daemon_switching = false;
+                    self.log_tail = None;
+                    self.daemon_attached = false;
+                    self.daemon_state = None;
+                    self.client = None;
+                    self.core = CoreState::Stopped;
+                    self.restart_kernel();
+                    self.toast_err(format!("后台内核重启失败，已切回内嵌模式: {error}"));
+                }
+                DaemonRestartOutcome::StopFailed {
+                    error,
+                    still_running,
+                } => match still_running {
+                    Some(state) => {
+                        self.daemon_busy = false;
+                        self.daemon_switching = false;
+                        self.restarting = false;
+                        self.daemon_attached = true;
+                        self.client =
+                            MeowClient::new(state.api_base.clone(), state.secret.clone()).ok();
+                        self.core = CoreState::Running {
+                            api_base: state.api_base.clone(),
+                            secret: state.secret.clone(),
+                            listeners: state.listeners.clone(),
+                        };
+                        self.daemon_state = Some(state);
+                        self.toast_err(format!("重启后台内核失败，仍连接原后台内核: {error}"));
+                    }
+                    None => {
+                        self.daemon_busy = false;
+                        self.daemon_switching = false;
+                        self.log_tail = None;
+                        self.daemon_attached = false;
+                        self.daemon_state = None;
+                        self.client = None;
+                        self.core = CoreState::Stopped;
+                        self.restart_kernel();
+                        self.toast_err(format!("停止后台内核失败，已切回内嵌模式: {error}"));
+                    }
+                },
+            },
             Event::DaemonStopped(Ok(())) => {
                 self.daemon_busy = false;
                 self.log_tail = None;
@@ -3955,13 +4038,19 @@ impl App {
     }
 
     fn confirm_restart(&mut self) {
-        if self.daemon_attached {
-            self.toast_info(
-                "当前连接后台内核；请按 x 切回内嵌，或使用 `meow-tui stop` / `meow-tui start`",
-            );
+        if self.daemon_busy {
+            self.toast_info("后台操作正在进行，请稍候…");
             return;
         }
-        let mut confirm = restart_confirm();
+        let mut confirm = if self.daemon_attached {
+            ConfirmModal {
+                title: "重启后台内核".into(),
+                message: "将停止并重新启动后台内核（期间代理会短暂中断）；退出 TUI 后代理仍会继续运行。确定继续吗？".into(),
+                action: ConfirmAction::RestartKernel,
+            }
+        } else {
+            restart_confirm()
+        };
         if self.settings_dirty {
             confirm
                 .message
@@ -3970,9 +4059,54 @@ impl App {
         self.modal = Some(Modal::Confirm(confirm));
     }
 
+    /// Restart the background daemon: stop the attached process, spawn a
+    /// fresh one with the same config/home, and reattach. If stopping fails
+    /// and the old daemon is still reachable it stays attached; if starting
+    /// the replacement fails, fall back to the embedded kernel.
+    fn restart_background(&mut self) {
+        if self.daemon_busy {
+            self.toast_info("后台操作正在进行，请稍候…");
+            return;
+        }
+        self.daemon_busy = true;
+        self.daemon_switching = true;
+        self.kernel_gen = self.kernel_gen.wrapping_add(1);
+        self.core = CoreState::Starting;
+        self.client = None;
+        self.restarting = false;
+        let config_path = self.config_path.clone();
+        let home = self
+            .daemon_state
+            .as_ref()
+            .and_then(|state| state.home.as_deref().map(PathBuf::from))
+            .or_else(|| self.home_dir.clone());
+        let event_tx = self.event_tx.clone();
+        self.toast_info("正在重启后台内核…");
+        tokio::spawn(async move {
+            let outcome = tokio::task::spawn_blocking(move || match crate::daemon::stop_silent() {
+                Ok(()) => match crate::daemon::start_wait(&config_path, home.as_deref()) {
+                    Ok(state) => DaemonRestartOutcome::Restarted(state),
+                    Err(error) => DaemonRestartOutcome::StartFailed(format!("{error:#}")),
+                },
+                Err(error) => {
+                    let still_running = crate::daemon::running_state();
+                    DaemonRestartOutcome::StopFailed {
+                        error: format!("{error:#}"),
+                        still_running,
+                    }
+                }
+            })
+            .await;
+            let outcome = outcome.unwrap_or_else(|error| {
+                DaemonRestartOutcome::StartFailed(format!("后台任务失败: {error}"))
+            });
+            let _ = event_tx.send(Event::DaemonStartedForRestart(outcome));
+        });
+    }
+
     fn restart_kernel(&mut self) {
         if self.daemon_attached {
-            self.toast_info("当前连接的是后台内核；请按 x 切回内嵌，或使用 `meow-tui stop` / `meow-tui start` 重启");
+            self.restart_background();
             return;
         }
         self.restarting = true;
@@ -4412,7 +4546,7 @@ fn help_modal() -> InfoModal {
             "  Tab / Shift+Tab    切换页面",
             "  1-9, 0             直接跳转页面",
             "  r                  刷新当前页面",
-            "  R                  重启内嵌内核（后台模式请按 x 切回）",
+            "  R                  重启内核（后台模式会重启后台进程并保持后台运行）",
             "  ?                  显示帮助",
             "  q / Ctrl+C         退出",
             "",
@@ -4463,6 +4597,7 @@ fn help_modal() -> InfoModal {
             "",
             "后台内核 / 自启动（内核页）",
             "  b  启动后台内核并切换（退出 TUI 后代理继续运行）",
+            "  R  重启后台内核（管理后台进程时无需退出 TUI）",
             "  x  停止后台内核并切回内嵌模式",
             "  a  启用 / 移除登录自启动",
             "",

@@ -1550,7 +1550,7 @@ fn draw_settings(frame: &mut Frame, area: Rect, app: &mut App, kind: SettingsKin
 
     if hint_lines.len() > 1 {
         let page_hint = match kind {
-            SettingsKind::Kernel => "端口/监听地址修改后按 R 重启；后台模式请先按 x 切回内嵌。",
+            SettingsKind::Kernel => "端口/监听地址修改后按 R 重启（后台模式会重启后台内核）。",
             SettingsKind::Dns => "DNS 修改会触发热重建；监听地址变更会尝试重新绑定。",
             SettingsKind::Sniffer => "嗅探对新建连接生效；已有连接不会重新嗅探。",
         };
@@ -1624,7 +1624,7 @@ fn draw_daemon_panel(frame: &mut Frame, area: Rect, app: &App) {
         Span::styled("操作  ", Style::default().fg(MUTED)),
         Span::styled(
             if app.daemon_attached {
-                "x 停止后台并切回内嵌"
+                "R 重启后台 · x 停止后台并切回内嵌"
             } else {
                 "b 启动后台内核并切换"
             },
@@ -1799,7 +1799,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
     items.push((
         "R",
         if app.daemon_attached {
-            "后台内核"
+            "重启后台"
         } else {
             "重启内核"
         },

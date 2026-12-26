@@ -85,6 +85,7 @@ sniffer:
 enum CliCommand {
     Daemon,
     Start,
+    Restart,
     Launch,
     Stop,
     Status,
@@ -126,6 +127,7 @@ impl Cli {
             match arg.as_str() {
                 "daemon" => command = Some(CliCommand::Daemon),
                 "start" => command = Some(CliCommand::Start),
+                "restart" => command = Some(CliCommand::Restart),
                 "launch" => command = Some(CliCommand::Launch),
                 "stop" => command = Some(CliCommand::Stop),
                 "status" => command = Some(CliCommand::Status),
@@ -199,9 +201,9 @@ impl Cli {
 fn print_help() {
     println!(
         "meow-tui {} — ratatui TUI with the meow-rs kernel embedded\n\n\
-用法:\n  meow-tui [选项]             打开 TUI（若后台内核已运行则自动连接）\n  meow-tui start              启动后台内核\n  meow-tui launch             静默拉起后台内核后立即退出（登录自启动使用）\n  meow-tui stop               停止后台内核\n  meow-tui status             查看后台内核状态\n  meow-tui daemon             前台运行无界面内核（供服务管理器使用）\n  meow-tui install            注册登录自启动 / 用户服务\n  meow-tui uninstall          移除自启动 / 用户服务\n  meow-tui geo status         查看 GeoIP / ASN / GeoSite 数据库状态\n  meow-tui geo update         立即下载 / 更新数据库\n\n\
+用法:\n  meow-tui [选项]             打开 TUI（若后台内核已运行则自动连接）\n  meow-tui start              启动后台内核\n  meow-tui restart            重启后台内核（未运行则启动；保留原配置目录）\n  meow-tui launch             静默拉起后台内核后立即退出（登录自启动使用）\n  meow-tui stop               停止后台内核\n  meow-tui status             查看后台内核状态\n  meow-tui daemon             前台运行无界面内核（供服务管理器使用）\n  meow-tui install            注册登录自启动 / 用户服务\n  meow-tui uninstall          移除自启动 / 用户服务\n  meow-tui geo status         查看 GeoIP / ASN / GeoSite 数据库状态\n  meow-tui geo update         立即下载 / 更新数据库\n\n\
 选项:\n  -f, --config <路径>   配置文件路径 (默认: %APPDATA%\\meow-tui\\config.yaml)\n  -d, --dir <目录>      meow 数据/配置目录（geodata、缓存、默认配置）\n  -t, --test            只校验配置并退出\n      --check-kernel    启动内嵌内核、打印监听信息后退出（诊断用）\n  -h, --help            显示帮助\n  -V, --version         显示版本\n\n\
-快捷键:\n  Tab 切换页面 · r 刷新 · R 重启内核 · ? 帮助 · q 退出\n",
+快捷键:\n  Tab 切换页面 · r 刷新 · R 重启内核（后台模式会重启后台进程）· ? 帮助 · q 退出\n",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -229,9 +231,12 @@ fn main() -> Result<()> {
     }
 
     match cli.command {
-        Some(CliCommand::Daemon) => return daemon::run(cli.config),
+        Some(CliCommand::Daemon) => return daemon::run(cli.config, cli.dir),
         Some(CliCommand::Start) => {
             return daemon::start(&cli.config, cli.dir.as_deref());
+        }
+        Some(CliCommand::Restart) => {
+            return daemon::restart(&cli.config, cli.dir.as_deref());
         }
         Some(CliCommand::Launch) => {
             return daemon::launch(&cli.config, cli.dir.as_deref());
